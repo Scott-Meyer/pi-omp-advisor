@@ -138,6 +138,9 @@ For inbox delivery, `npm run test:pi` drives the installed `pi` binary in RPC
 mode against an isolated agent dir and a local fake provider (about 40s). It
 checks what the primary model is actually sent when a held advisory meets a
 peer-started run, a mid-run resume, a normal prompt, and inbox "Deliver all".
+With `RUN_TUI=1` (Python with `pexpect`), it also runs the real TUI against a
+failing advisor provider and checks that the error is not drawn over the editor,
+that the footer shows `⚠`, and that `/advisor status` explains it.
 
 Then an end-to-end headless run, in a scratch directory, against a file with an
 obvious defect so the advisor actually has something to say:

@@ -187,7 +187,16 @@ Use `/advisor config` to change each advisor's budget and primary-reasoning sett
 budget, retained message count, whole-history reset count, advisor wakes/model
 requests/tool calls, and pending turn batch. The live route also appears in the
 compact footer, stream selector/header, inbox labels, and delivered Advisor
-cards. Cards record the model that generated each `advise` tool call; an in-place
+cards.
+
+When an advisor fails (a review errors, its session cannot start, or its
+`model:` does not resolve), the footer shows `⚠` next to it, for example
+`advisor: gpt-6-astra ON ⚠`, and `/advisor status` shows the error and when it
+happened. A failing advisor stays on and retries at its next review; the mark
+clears when a review succeeds, and status keeps the last error, marked
+recovered. In the TUI, these errors are not written to the terminal, where they
+would land on top of the editor. Print, JSON, and RPC runs still write them to
+stderr. Cards record the model that generated each `advise` tool call; an in-place
 revision updates that provenance to the model that generated the replacement
 text. Changing this extension still requires `/reload` before the new policy is
 active. On OMP, use the namespaced `/pi-advisor` command because `/advisor` is

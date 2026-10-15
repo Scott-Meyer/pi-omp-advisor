@@ -6,6 +6,11 @@ http.createServer(async (req, res) => {
   const tools = (body.tools||[]).map(t=>t?.function?.name);
   const advisor = tools.includes("advise");
   appendFileSync(log, JSON.stringify({ t: Date.now(), advisor, messages: body.messages }) + "\n");
+  if (advisor && process.env.ADVISOR_FAIL === "1") {
+    res.writeHead(500, {"content-type":"application/json"});
+    res.end(JSON.stringify({ error: { message: "ADVISOR-PROVIDER-DOWN", type: "server_error" } }));
+    return;
+  }
   const delay = advisor ? 0 : Number(process.env.PRIMARY_DELAY_MS||800);
   await new Promise(r => setTimeout(r, delay));
   res.writeHead(200, {"content-type":"text/event-stream"});

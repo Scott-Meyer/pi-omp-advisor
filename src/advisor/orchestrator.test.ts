@@ -14,6 +14,7 @@ import { ADVISOR_COMMUNICATION_TOOLS } from "./advise-tool.ts";
 import { ADVISOR_STOP_TOOLS } from "./stop-tools.ts";
 import type { PrimaryStopAccess } from "./primary-stop.ts";
 import { discoverAdvisorConfigs } from "./watchdog-config.ts";
+import { formatAdvisorStatusBar } from "../index.ts";
 
 function deferred() {
   let resolve!: () => void;
@@ -340,6 +341,115 @@ test("a failed review with primary reasoning retries without resending that reas
   assert.equal(orchestrator.statusOverview()[0]!.status, "running");
   await orchestrator.start(await discoverAdvisorConfigs(cwd, agentDir), { cwd, model } as ExtensionContext, {}, agentDir);
   assert.equal(orchestrator.statusOverview()[0]!.usage!.modelResponses, 0, "a fresh runtime starts a new ledger");
+});
+
+test("a late review failure marks the footer without writing to the terminal, and recovery clears it", async t => {
+  const cwd = await mkdtemp(join(tmpdir(), "advisor-error-"));
+  const agentDir = join(cwd, "agent-config");
+  await mkdir(agentDir);
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  await writeFile(join(cwd, "WATCHDOG.yml"), "main: true\nmaxBehind: 1\nadvisors:\n  - name: reviewer\n");
+  const reported: string[] = [];
+  const footers: (string | undefined)[] = [];
+  let orchestrator!: AdvisorOrchestrator;
+  // The footer as the extension renders it, sampled only when the orchestrator says status changed.
+  const footer = () => formatAdvisorStatusBar({ runtimeEnabled: true, paused: false, advisors: orchestrator.statusOverview() });
+  const host: OrchestratorHost = {
+    sendCustom() {}, preserveAdvice() {}, pendingAdvice: () => [],
+    reviseAdvice: () => false, withdrawAdvice: () => false,
+    currentTool: () => ({ status: "idle", activeCount: 0 }),
+    requestStop: () => ({ requested: false, status: "disabled", message: "Not enabled" }),
+    isStreaming: () => false, isAborting: () => false, isAutoResumeSuppressed: () => false, hasQueuedWork: () => false, setStatus() {},
+    reportError: message => { reported.push(message); },
+    statusChanged: () => { footers.push(footer()); },
+  };
+  const model = { id: "fixture", name: "fixture", provider: "fixture", api: "openai-completions", reasoning: false, input: ["text"], contextWindow: 100_000, maxTokens: 4096, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } } as NonNullable<ExtensionContext["model"]>;
+  let failNext = true;
+  const createSession: typeof createAgentSession = async options => {
+    const agent = new Agent({
+      initialState: { model, systemPrompt: options?.resourceLoader?.getSystemPrompt() ?? "", tools: [] },
+      streamFn: () => {
+        const failing = failNext;
+        failNext = false;
+        const message: AssistantMessage = {
+          role: "assistant", provider: model.provider, model: model.id, api: model.api, timestamp: Date.now(),
+          content: [{ type: "text", text: failing ? "" : "Reviewed." }],
+          stopReason: failing ? "error" : "stop",
+          ...(failing ? { errorMessage: "429 rate limited by provider" } : {}),
+          usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        };
+        const stream = createAssistantMessageEventStream();
+        if (failing) stream.push({ type: "error", reason: "error", error: message });
+        else stream.push({ type: "done", reason: "stop", message });
+        stream.end();
+        return stream;
+      },
+    });
+    return { session: { agent, dispose: () => agent.abort() } } as unknown as Awaited<ReturnType<typeof createAgentSession>>;
+  };
+  const stderr: unknown[] = [];
+  const originalError = console.error;
+  console.error = (...args: unknown[]) => { stderr.push(args); };
+  t.after(() => { console.error = originalError; });
+
+  orchestrator = new AdvisorOrchestrator(host, createSession);
+  t.after(() => orchestrator.disposeAll());
+  await orchestrator.start(await discoverAdvisorConfigs(cwd, agentDir), { cwd, model } as ExtensionContext, {}, agentDir);
+  assert.equal(footer(), "advisor: reviewer · fixture ON");
+
+  // The primary settles; the review fails afterwards, with no primary event to refresh anything.
+  update(orchestrator, true);
+  assert.equal(await orchestrator.drainForExit(2_000), true);
+  assert.deepEqual(footers, ["advisor: reviewer · fixture ON ⚠"], "the failure itself refreshes the footer");
+  assert.equal(reported.length, 1);
+  assert.match(reported[0]!, /reviewer.*429 rate limited by provider/);
+  assert.deepEqual(stderr, [], "nothing is written over the editor");
+  const failed = orchestrator.statusOverview()[0]!;
+  assert.equal(failed.status, "error");
+  assert.match(failed.lastError?.message ?? "", /429 rate limited/);
+
+  // The next review succeeds; the mark clears on its own, and status still explains what happened.
+  update(orchestrator, true);
+  // drainForExit does not wait on an advisor in error, so wait for the recovery itself.
+  for (let waited = 0; footers.length < 2 && waited < 2_000; waited += 20) await new Promise(r => setTimeout(r, 20));
+  assert.deepEqual(footers, ["advisor: reviewer · fixture ON ⚠", "advisor: reviewer · fixture ON"]);
+  const recovered = orchestrator.statusOverview()[0]!;
+  assert.equal(recovered.status, "running");
+  assert.match(recovered.lastError?.message ?? "", /429 rate limited/, "the last error stays visible in status after recovery");
+});
+
+test("an advisor that fails to start is reported and listed, not written to the terminal", async t => {
+  const cwd = await mkdtemp(join(tmpdir(), "advisor-start-fail-"));
+  const agentDir = join(cwd, "agent-config");
+  await mkdir(agentDir);
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  await writeFile(join(cwd, "WATCHDOG.yml"), "main: true\nadvisors:\n  - name: reviewer\n");
+  const reported: string[] = [];
+  let statusChanges = 0;
+  const host: OrchestratorHost = {
+    sendCustom() {}, preserveAdvice() {}, pendingAdvice: () => [],
+    reviseAdvice: () => false, withdrawAdvice: () => false,
+    currentTool: () => ({ status: "idle", activeCount: 0 }),
+    requestStop: () => ({ requested: false, status: "disabled", message: "Not enabled" }),
+    isStreaming: () => false, isAborting: () => false, isAutoResumeSuppressed: () => false, hasQueuedWork: () => false, setStatus() {},
+    reportError: message => { reported.push(message); },
+    statusChanged: () => { statusChanges++; },
+  };
+  const stderr: unknown[] = [];
+  const originalError = console.error;
+  console.error = (...args: unknown[]) => { stderr.push(args); };
+  t.after(() => { console.error = originalError; });
+  const orchestrator = new AdvisorOrchestrator(host, async () => { throw new Error("no credentials for fixture"); });
+  t.after(() => orchestrator.disposeAll());
+  await orchestrator.start(await discoverAdvisorConfigs(cwd, agentDir), { cwd } as ExtensionContext, {}, agentDir);
+
+  const [entry] = orchestrator.statusOverview();
+  assert.equal(entry?.status, "start_failed");
+  assert.match(entry?.lastError?.message ?? "", /reviewer.*no credentials for fixture/);
+  assert.equal(reported.length, 1);
+  assert.ok(statusChanges > 0);
+  assert.deepEqual(stderr, []);
+  assert.equal(formatAdvisorStatusBar({ runtimeEnabled: true, paused: false, advisors: orchestrator.statusOverview() }), "advisor: OFF ⚠");
 });
 
 test("a zero-config default advisor inherits the active chat model and thinking level", async t => {

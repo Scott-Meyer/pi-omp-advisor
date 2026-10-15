@@ -58,7 +58,7 @@ import { attachEnterDelivery } from "./advisor/enter-delivery.ts";
 import { showAdvisorStream } from "./advisor/stream-view.ts";
 import { pickModel } from "./advisor/model-picker.ts";
 import { AdvisorInbox, type QueuedAdvisorNote } from "./advisor/advisor-inbox.ts";
-import { AdvisorOrchestrator, type AdvisorStatusOverviewItem, type OrchestratorHost } from "./advisor/orchestrator.ts";
+import { AdvisorOrchestrator, type AdvisorErrorRecord, type AdvisorStatusOverviewItem, type OrchestratorHost } from "./advisor/orchestrator.ts";
 import { formatAdvisorUsage } from "./advisor/usage.ts";
 import { renderAdvisorMessage, type AdvisorMessageDetails } from "./advisor/advisor-message.ts";
 import { RequestedBooleanState, SerializedTransition } from "./advisor/serialized-transition.ts";
@@ -138,6 +138,15 @@ export function cleanModelId(model: string | undefined): string | undefined {
   return segments.length > 0 ? segments[segments.length - 1] : trimmed;
 }
 
+const FOLLOW_MODEL_FAILURE = "failed to follow the active chat model";
+
+/** Footer mark for an advisor that is failing or could not start. */
+export const ADVISOR_ERROR_MARK = "⚠";
+
+function isAdvisorFailureStatus(status: string | undefined): boolean {
+  return status === "error" || status === "no_model" || status === "start_failed";
+}
+
 /**
  * Format the compact status footer string for ctx.ui.setStatus("advisor", ...).
  */
@@ -147,9 +156,15 @@ export function formatAdvisorStatusBar(options: {
   starting?: boolean;
   queuedCount?: number;
   advisors?: Array<{ name: string; model?: string; status?: string }>;
+  /** An advisor problem outside any one advisor, such as a failed start. */
+  error?: boolean;
 }): string | undefined {
   const { runtimeEnabled, paused, starting = false, queuedCount = 0, advisors = [] } = options;
   const queuedStr = queuedCount > 0 ? ` · ${queuedCount} queued` : "";
+  // Advisor failures are reported here rather than written to the terminal,
+  // where they land on top of the editor. Details: `/advisor status`.
+  const failing = options.error === true || advisors.some(a => isAdvisorFailureStatus(a.status));
+  const errorStr = failing ? ` ${ADVISOR_ERROR_MARK}` : "";
 
   // Off or paused takes no footer space. Queued notes stay visible in the
   // inbox widget, which also marks a pause.
@@ -159,23 +174,24 @@ export function formatAdvisorStatusBar(options: {
     return "advisor: starting…";
   }
 
-  const unusable = advisors.filter(a => a.status === "no_model");
+  const unusable = advisors.filter(a => a.status === "no_model" || a.status === "start_failed");
   if (advisors.length > 0 && unusable.length === advisors.length) {
-    return "advisor: OFF (no model)";
+    return advisors.every(a => a.status === "no_model") ? `advisor: OFF (no model)${errorStr}` : `advisor: OFF${errorStr}`;
   }
 
-  const activeAdvisors = advisors.filter(a => a.status === "running" || a.status === "paused");
-  if (activeAdvisors.length === 0) return undefined;
+  // A failing advisor is still on: it retries at its next review.
+  const activeAdvisors = advisors.filter(a => a.status === "running" || a.status === "paused" || a.status === "error");
+  if (activeAdvisors.length === 0) return failing ? `advisor: OFF${errorStr}` : undefined;
 
   if (activeAdvisors.length === 1) {
     const item = activeAdvisors[0]!;
     const clean = cleanModelId(item.model) ?? "no model";
     const name = item.name;
     const label = (name === "default" || name === "advisor") ? clean : `${name} · ${clean}`;
-    return `advisor: ${label} ON${queuedStr}`;
+    return `advisor: ${label} ON${errorStr}${queuedStr}`;
   }
 
-  return `advisors: ${activeAdvisors.length} active ON${queuedStr}`;
+  return `advisors: ${activeAdvisors.length} active ON${errorStr}${queuedStr}`;
 }
 
 /**
@@ -327,6 +343,8 @@ export default function (pi: ExtensionAPI) {
   let isStarting = false;
   /** Run mode/host of the live session, captured at session_start. */
   let lastMode: ExtensionContext["mode"] | undefined;
+  /** A failure outside any one advisor (starting the roster, following a model change). */
+  let hostError: AdvisorErrorRecord | undefined;
   let ompHost = isOmpExtensionApi(pi);
   const advisorCommandName = () => ompHost ? "/pi-advisor" : "/advisor";
   const activeThinkingLevel = (ctx: ExtensionContext) => {
@@ -415,6 +433,22 @@ export default function (pi: ExtensionAPI) {
     inbox.restore(items);
   }
 
+  /**
+   * Where an advisor problem goes. In the TUI, stderr draws over the editor, so
+   * the footer mark and `/advisor status` carry it there; print, JSON, and RPC
+   * callers have no footer and keep stderr.
+   */
+  function reportAdvisorProblem(message: string): void {
+    const mode = (sessionContext?.mode ?? lastMode) as string | undefined;
+    if (mode !== "tui" && mode !== "interactive") console.error(`[pi-omp-advisor] ${message}`);
+  }
+
+  function recordHostError(message: string): void {
+    hostError = { message, at: Date.now() };
+    reportAdvisorProblem(message);
+    updateAdvisorStatus();
+  }
+
   function updateAdvisorStatus(ctx = sessionContext): void {
     if (!ctx?.hasUI) return;
     const overview = orchestrator?.statusOverview();
@@ -423,6 +457,7 @@ export default function (pi: ExtensionAPI) {
       paused: advisorPaused,
       queuedCount: inbox.items.length,
       advisors: overview,
+      error: hostError !== undefined,
     });
     ctx.ui.setStatus("advisor", text);
   }
@@ -753,6 +788,8 @@ export default function (pi: ExtensionAPI) {
       isAutoResumeSuppressed: () => primaryInterruption.autoResumeSuppressed,
       hasQueuedWork: () => ctx.hasPendingMessages(),
       setStatus: text => ctx.ui.setStatus("advisor", text),
+      reportError: message => reportAdvisorProblem(message),
+      statusChanged: () => updateAdvisorStatus(),
       toolPreview: (call, result) => toolPreview?.(call, result),
       toolSource(toolName) {
         try {
@@ -798,6 +835,7 @@ export default function (pi: ExtensionAPI) {
       advisorRosterAvailable = discovered.advisors.length > 0 || discovered.configFound || runtimeEnabled || force;
       if (!advisorRosterAvailable || !runtimeEnabled) {
         orchestrator = undefined;
+        hostError = undefined;
         return;
       }
       // Preserve Pi's existing child-session runtime contract without forcing
@@ -815,6 +853,12 @@ export default function (pi: ExtensionAPI) {
       orchestrator.setPreserveOnly(isHeadlessMode(ctx.mode));
       await orchestrator.start(discovered, ctx, piModelRuntime ?? ctx.modelRegistry, agentDir, piModelRuntime, activeThinkingLevel(ctx));
       if (advisorPaused) await orchestrator.setPaused(true);
+      // A successful start replaces any earlier start failure; per-advisor
+      // failures from this start are in the new roster's own status.
+      hostError = undefined;
+    } catch (err) {
+      recordHostError(`failed to start advisors: ${err instanceof Error ? err.message : String(err)}`);
+      throw err;
     } finally {
       isStarting = false;
       updateAdvisorStatus(ctx);
@@ -833,10 +877,11 @@ export default function (pi: ExtensionAPI) {
       inbox.items.length > 0 ||
       ctx.sessionManager.getBranch().some(entry => entry.type === "custom_message" && isAdvisorMessageType(entry.customType));
     updateInboxWidget(ctx);
+    hostError = undefined;
     try {
       await startOrchestrator(ctx);
-    } catch (err) {
-      console.error(`[pi-omp-advisor] startOrchestrator failed: ${err instanceof Error ? err.stack : String(err)}`);
+    } catch {
+      // Recorded by startOrchestrator: footer mark, `/advisor status`, and stderr outside the TUI.
     }
     updateAdvisorStatus(ctx);
   });
@@ -852,8 +897,9 @@ export default function (pi: ExtensionAPI) {
         // Retarget existing unpinned children in place. Rebuilding the full
         // orchestrator would discard review state and disrupt pinned advisors.
         await orchestrator.followActiveChatModel(ctx.model, activeThinkingLevel(ctx));
+        if (hostError?.message.startsWith(FOLLOW_MODEL_FAILURE)) hostError = undefined;
       } catch (err) {
-        console.error(`[pi-omp-advisor] failed to follow the active chat model: ${err instanceof Error ? err.stack : String(err)}`);
+        recordHostError(`${FOLLOW_MODEL_FAILURE}: ${err instanceof Error ? err.message : String(err)}`);
       }
       updateAdvisorStatus(ctx);
     });
@@ -1931,12 +1977,13 @@ export default function (pi: ExtensionAPI) {
       return `PAUSED · ${queued}`;
     }
     if (isActive()) {
+      const mark = hostError || overview.some(s => isAdvisorFailureStatus(s.status)) ? ` ${ADVISOR_ERROR_MARK}` : "";
       if (overview.length === 1) {
         const clean = cleanModelId(overview[0]?.model) ?? "no model";
         const routeType = inheritedRouteConfigured ? "session model" : "pinned";
-        return `ON · ${clean} (${routeType}) · ${queued}`;
+        return `ON${mark} · ${clean} (${routeType}) · ${queued}`;
       }
-      return `ON · ${overview.length} advisors · ${queued}`;
+      return `ON${mark} · ${overview.length} advisors · ${queued}`;
     }
     if (runtimeOverride === false || !runtimeEnabled) return `OFF · ${queued}`;
     return `not running · ${queued}`;
@@ -2181,8 +2228,11 @@ export default function (pi: ExtensionAPI) {
       (s.flushOnSettled === false ? " · waits for turn batch" : "") +
       ` · wakes: ${s.wakes}` +
       (s.usage ? `; ${formatAdvisorUsage(s.usage)}` : "") +
-      (s.context ? `; context ~${s.context.estimatedTokens}/${s.context.limitTokens} tokens, ${s.context.retainedMessages} messages, ${s.context.resets} reset(s)${s.context.trimmed ? " (older content expired/shortened)" : ""}; primary reasoning ${s.includePrimaryThinking ? "included" : "excluded"}` : "");
-    const unusable = overview.filter(s => s.status === "no_model");
+      (s.context ? `; context ~${s.context.estimatedTokens}/${s.context.limitTokens} tokens, ${s.context.retainedMessages} messages, ${s.context.resets} reset(s)${s.context.trimmed ? " (older content expired/shortened)" : ""}; primary reasoning ${s.includePrimaryThinking ? "included" : "excluded"}` : "") +
+      (s.lastError ? `; ${describeError(s.lastError, isAdvisorFailureStatus(s.status))}` : "");
+    const describeError = (error: AdvisorErrorRecord, current: boolean) =>
+      `${current ? `${ADVISOR_ERROR_MARK} error` : "last error (recovered)"} at ${new Date(error.at).toLocaleTimeString()}: ${error.message}`;
+    const unusable = overview.filter(s => s.status === "no_model" || s.status === "start_failed");
     const state = advisorPaused
       ? `paused — ${inbox.items.length} queued ${inbox.items.length === 1 ? "advisory" : "advisories"} retained; no new advisor work will start (${overview.map(describe).join(", ")})`
       : isActive()
@@ -2191,9 +2241,12 @@ export default function (pi: ExtensionAPI) {
         ? `off (disabled for this session via ${advisorCommandName()} off)`
         : unusable.length > 0
           ? `off — every configured advisor failed to start: ${unusable.map(describe).join(", ")}. ` +
-            `Fix the \`model:\` values in WATCHDOG.yml (use "<provider>/<id>" from a model you have credentials for), or run ${advisorCommandName()} config.`
+            (unusable.some(s => s.status === "no_model")
+              ? `Fix the \`model:\` values in WATCHDOG.yml (use "<provider>/<id>" from a model you have credentials for), or run ${advisorCommandName()} config.`
+              : `Fix the cause above, then run ${advisorCommandName()} on.`)
           : `off (disabled for this process type — run ${advisorCommandName()} on, or ${advisorCommandName()} config)`;
-    ctx.ui.notify(`pi-omp-advisor: ${state}${subagentNote}`, "info");
+    const hostErrorNote = hostError ? ` ${describeError(hostError, true)}` : "";
+    ctx.ui.notify(`pi-omp-advisor: ${state}${subagentNote}${hostErrorNote}`, hostError || overview.some(s => isAdvisorFailureStatus(s.status)) ? "warning" : "info");
   }
 
   // `/advisor` matches upstream Pi muscle memory. OMP reserves that name for

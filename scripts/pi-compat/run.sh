@@ -48,5 +48,9 @@ check prompt 'r => r.inboxAtExit === 0 && r.requests.length === 1 && r.requests[
 check manual 'r => r.inboxAtExit === 0 && r.requests.length === 1 && r.requests[0].filter(l => l === "NOTE").length === 1' \
   "Deliver all from the inbox starts one turn with the note exactly once"
 
+if [ "${RUN_TUI:-}" = 1 ]; then # needs Python with pexpect
+  if python3 "$HERE/tui-error-probe.py" "$REPO" "$HERE"; then :; else failures=$((failures + 1)); fi
+fi
+
 echo "pi $(pi --version)"
 exit $failures

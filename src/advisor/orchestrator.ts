@@ -140,7 +140,8 @@ const CATCHUP_TIMEOUT_MS = 30_000;
  */
 const BACKLOG_CATCHUP_DEFAULT: number | "off" = "off";
 
-export type AdvisorRuntimeStatus = "running" | "paused" | "quota_exhausted" | "error" | "no_model";
+/** `error` is a live advisor whose last review failed (it retries); `start_failed` never started. */
+export type AdvisorRuntimeStatus = "running" | "paused" | "quota_exhausted" | "error" | "no_model" | "start_failed";
 
 type AdvisorSession = Awaited<ReturnType<typeof createAgentSession>>["session"];
 
@@ -204,6 +205,8 @@ interface ActiveAdvisor {
   status: AdvisorRuntimeStatus;
   /** A reset failure invalidates this runtime; ordinary provider errors remain retryable. */
   halted: boolean;
+  /** The most recent failure, kept after recovery so status can still explain it. */
+  lastError?: AdvisorErrorRecord;
   /**
    * Whether to include the primary's reasoning in observations. Off by
    * default; an explicit opt-in can still fall back to text-only on error.
@@ -220,8 +223,15 @@ interface ActiveAdvisor {
   usageConnection: AdvisorUsageConnection;
 }
 
+export interface AdvisorErrorRecord {
+  message: string;
+  at: number;
+}
+
 export interface AdvisorStatusOverviewItem {
   name: string;
+  /** The most recent failure; `status` says whether the advisor is still in error. */
+  lastError?: AdvisorErrorRecord;
   /** Live provider/model route, or the unresolved configured selector. */
   model?: string;
   status: AdvisorRuntimeStatus;
@@ -260,6 +270,14 @@ export interface OrchestratorHost {
   isAutoResumeSuppressed(): boolean;
   hasQueuedWork(): boolean;
   setStatus(text: string): void;
+  /**
+   * An advisor problem the person may want to know about. The host decides
+   * how to show it; without this, it is written to stderr. The same failure is
+   * also reflected in `statusOverview()`.
+   */
+  reportError?(message: string): void;
+  /** An advisor's status changed outside any host event (a late failure or recovery). */
+  statusChanged?(): void;
 }
 
 export class AdvisorOrchestrator {
@@ -291,9 +309,9 @@ export class AdvisorOrchestrator {
   #asideFlushScheduled = false;
   #syncBacklog: SyncBacklogConfig = BACKLOG_CATCHUP_DEFAULT;
   #immuneTurns: number = ADVISOR_IMMUNE_TURNS_DEFAULT;
-  /** Advisors skipped because their explicit `model:` did not resolve, kept so
-   *  `/advisor status` reports `no_model` rather than hiding them entirely. */
-  #noModelAdvisors: { name: string; model?: string; status: AdvisorRuntimeStatus }[] = [];
+  /** Advisors that never started (an unresolved explicit `model:`, or a failed
+   *  session start), kept so `/advisor status` reports them rather than hiding them. */
+  #noModelAdvisors: { name: string; model?: string; status: AdvisorRuntimeStatus; lastError?: AdvisorErrorRecord }[] = [];
   #notebookEnabled = false;
   #notebooks = new Map<string, NotebookEntry>();
 
@@ -397,6 +415,7 @@ export class AdvisorOrchestrator {
           name: a.config.name,
           model: this.#modelLabel(a),
           status: a.status,
+          ...(a.lastError ? { lastError: a.lastError } : {}),
           backlog: a.queue.reduce((sum, item) => sum + item.turns, 0),
           backlogMessages: a.queue.reduce((sum, item) => sum + item.batch.length, 0),
           pendingTurns: a.awaitingTurns,
@@ -415,6 +434,7 @@ export class AdvisorOrchestrator {
         name: a.name,
         model: a.model,
         status: a.status,
+        ...(a.lastError ? { lastError: a.lastError } : {}),
         backlog: 0,
         backlogMessages: 0,
         pendingTurns: 0,
@@ -524,18 +544,18 @@ export class AdvisorOrchestrator {
       // model instead would silently hand the advisor the session default — the
       // primary's own model and latency — which is the opposite of what someone
       // pinning a fast advisor model asked for, and buries the config error.
-      console.error(
-        `[pi-omp-advisor] advisor "${config.name}": no model matched "${config.model}" — advisor not started. ` +
-          `Expected "<provider>/<id>" naming a model pi has credentials for.`,
-      );
-      this.#noModelAdvisors.push({ name: config.name, model: config.model, status: "no_model" });
+      const message =
+        `advisor "${config.name}": no model matched "${config.model}" — advisor not started. ` +
+        `Expected "<provider>/<id>" naming a model pi has credentials for.`;
+      this.#noModelAdvisors.push({ name: config.name, model: config.model, status: "no_model", lastError: { message, at: Date.now() } });
+      this.#report(message);
       return undefined;
     }
 
     const stopRequested = config.tools?.includes("request_stop") === true;
     const stopEnabled = stopRequested && !isOmpHost(ctx);
     if (stopRequested && !stopEnabled) {
-      console.warn(`[pi-omp-advisor] advisor "${config.name}": request_stop is unavailable on OMP 18.2.4 because its extension context does not expose abort-in-progress state; the grant is disabled to fail closed.`);
+      this.#report(`advisor "${config.name}": request_stop is unavailable on OMP 18.2.4 because its extension context does not expose abort-in-progress state; the grant is disabled to fail closed.`);
     }
     const toolNames = config.tools === undefined ? ADVISOR_DEFAULT_TOOL_NAMES : new Set(config.tools);
     const effectiveToolNames = [...toolNames].filter(name => stopEnabled || name !== "request_stop");
@@ -590,7 +610,10 @@ export class AdvisorOrchestrator {
       memory = installAdvisorMemoryOrDispose(created.session, config.contextTokens, this.#notebookHandover(sourceName));
       session = created.session;
     } catch (err) {
-      console.error(`[pi-omp-advisor] advisor "${config.name}": failed to start: ${String(err)}`);
+      const message = `advisor "${config.name}": failed to start: ${err instanceof Error ? err.message : String(err)}`;
+      this.#noModelAdvisors.push({ name: config.name, model: config.model, status: "start_failed", lastError: { message, at: Date.now() } });
+      this.#report(message);
+      this.#host.statusChanged?.();
       return undefined;
     }
 
@@ -874,8 +897,8 @@ export class AdvisorOrchestrator {
         advisor.session = created.session;
         advisor.memory = newMemory;
         advisor.adviseState = adviseState;
-        advisor.status = "running";
         advisor.halted = false;
+        this.#markRunning(advisor);
         oldUsageConnection.dispose();
         oldMemory.dispose();
         oldSession.dispose();
@@ -884,9 +907,8 @@ export class AdvisorOrchestrator {
         oldUsageConnection.dispose();
         oldMemory.dispose();
         oldSession.dispose();
-        advisor.status = "error";
         advisor.halted = true;
-        console.error(`[pi-omp-advisor:${advisor.config.name}] failed to rebuild advisor session on context reset: ${String(err)}`);
+        this.#recordError(advisor, `failed to rebuild advisor session on context reset: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
   }
@@ -1115,7 +1137,7 @@ export class AdvisorOrchestrator {
       return true;
     };
     try {
-      if (await attempt(advisor.includeThinking)) advisor.status = "running";
+      if (await attempt(advisor.includeThinking)) this.#markRunning(advisor);
     } catch (err) {
       if (this.#paused || advisor.disposed || advisor.generation !== generation) return;
       if (advisor.includeThinking) {
@@ -1127,23 +1149,37 @@ export class AdvisorOrchestrator {
         reviewSession.agent.state.messages = [];
         retryNotice = "Advisor history cleared after a failed review. This retry excludes primary reasoning; pending advice may refer to the earlier context.";
         try {
-          if (await attempt(false)) advisor.status = "running";
+          if (await attempt(false)) this.#markRunning(advisor);
           return;
         } catch (retryErr) {
           const discarded = advisor.adviseState.discardDeferredNotes();
           for (const note of discarded) advisor.emissionGuard.forget(note.note);
-          advisor.status = "error";
-          console.error(
-            `[pi-omp-advisor:${advisor.config.name}] advisor turn failed after thinking-stripped retry: ${retryErr instanceof Error ? retryErr.message : String(retryErr)}`,
-          );
+          this.#recordError(advisor, `advisor turn failed after thinking-stripped retry: ${retryErr instanceof Error ? retryErr.message : String(retryErr)}`);
           return;
         }
       }
       const discarded = advisor.adviseState.discardDeferredNotes();
       for (const note of discarded) advisor.emissionGuard.forget(note.note);
-      advisor.status = "error";
-      console.error(`[pi-omp-advisor:${advisor.config.name}] advisor turn failed: ${err instanceof Error ? err.message : String(err)}`);
+      this.#recordError(advisor, `advisor turn failed: ${err instanceof Error ? err.message : String(err)}`);
     }
+  }
+
+  #recordError(advisor: ActiveAdvisor, message: string): void {
+    advisor.status = "error";
+    advisor.lastError = { message, at: Date.now() };
+    this.#report(`advisor "${advisor.config.name}": ${message}`);
+    this.#host.statusChanged?.();
+  }
+
+  #markRunning(advisor: ActiveAdvisor): void {
+    const recovered = advisor.status === "error";
+    advisor.status = "running";
+    if (recovered) this.#host.statusChanged?.();
+  }
+
+  #report(message: string): void {
+    if (this.#host.reportError) this.#host.reportError(message);
+    else console.error(`[pi-omp-advisor] ${message}`);
   }
 
   #isImmuneTurnActive(): boolean {

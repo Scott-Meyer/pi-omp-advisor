@@ -189,7 +189,8 @@ test("formatAdvisorStatusBar formats clear, concise status lines across all stat
         { name: "broken", model: "invalid-provider/model", status: "no_model" },
       ],
     }),
-    "advisor: gpt-6-astra ON",
+    "advisor: gpt-6-astra ON ⚠",
+    "one configured advisor isn't running, so the footer says something is wrong",
   );
 
   // All configured advisors failed to resolve model
@@ -199,8 +200,35 @@ test("formatAdvisorStatusBar formats clear, concise status lines across all stat
       paused: false,
       advisors: [{ name: "default", model: "invalid/model", status: "no_model" }],
     }),
-    "advisor: OFF (no model)",
+    "advisor: OFF (no model) ⚠",
   );
+
+  // A failing review leaves the advisor on (it retries) and marks it
+  assert.equal(
+    formatAdvisorStatusBar({
+      runtimeEnabled: true,
+      paused: false,
+      queuedCount: 2,
+      advisors: [{ name: "default", model: "openai/gpt-6-astra", status: "error" }],
+    }),
+    "advisor: gpt-6-astra ON ⚠ · 2 queued",
+  );
+
+  // Nothing started, for a reason other than a model selector
+  assert.equal(
+    formatAdvisorStatusBar({
+      runtimeEnabled: true,
+      paused: false,
+      advisors: [
+        { name: "default", model: "openai/gpt-6-astra", status: "start_failed" },
+        { name: "broken", model: "invalid/model", status: "no_model" },
+      ],
+    }),
+    "advisor: OFF ⚠",
+  );
+
+  // The roster itself failed to start
+  assert.equal(formatAdvisorStatusBar({ runtimeEnabled: true, paused: false, error: true }), "advisor: OFF ⚠");
 });
 
 test("formatEconomySummary describes turn batching and reaction timeouts concisely", () => {
@@ -843,19 +871,19 @@ test("saving a main-session default while OFF recomputes the current session", a
     await handler("", ctx as any);
     const filePath = path.join(agentDir, "WATCHDOG.yml");
     assert.equal((await loadWatchdogConfigFile(filePath)).main, true);
-    assert.ok(statuses.includes("advisor: OFF (no model)"), `expected an attempted activation, got ${statuses.join(", ")}`);
+    assert.ok(statuses.includes("advisor: OFF (no model) ⚠"), `expected an attempted activation, got ${statuses.join(", ")}`);
 
     // Temporary OFF lasts until the user deliberately changes and saves the persistent default.
     await handler("off", ctx as any);
     assert.equal(statuses.at(-1), undefined, "off leaves the footer");
-    const activations = statuses.filter(status => status === "advisor: OFF (no model)").length;
+    const activations = statuses.filter(status => status === "advisor: OFF (no model) ⚠").length;
     await saveWatchdogConfigFile(filePath, { main: false, advisors: [{ name: "reviewer", model: "openai/unavailable" }] });
     controlsVisits = 0;
     defaultsVisits = 0;
     await handler("", ctx as any);
     assert.equal((await loadWatchdogConfigFile(filePath)).main, true);
-    assert.ok(statuses.filter(status => status === "advisor: OFF (no model)").length > activations);
-    assert.equal(statuses.at(-1), "advisor: OFF (no model)");
+    assert.ok(statuses.filter(status => status === "advisor: OFF (no model) ⚠").length > activations);
+    assert.equal(statuses.at(-1), "advisor: OFF (no model) ⚠");
   } finally {
     if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = previous;
