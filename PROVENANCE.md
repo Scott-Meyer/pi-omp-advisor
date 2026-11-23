@@ -226,6 +226,38 @@ copyright Scott Meyer, MIT (see `LICENSE`):
    those finalized events too, rather than slicing a potentially shortened history.
    `src/advisor/usage.ts` and its tests are original to this project (Scott Meyer, MIT).
 
+17. **One writer into the primary session.** Pi can't safely take a write
+   while it compacts (manually or inside a run), summarizes a `/tree` branch,
+   prepares a run, or runs a submitted prompt's preflight, though `isIdle()`
+   is true in that last window and no run is active in most of the others. A
+   write then races that work: a triggered message starts a run mid-compaction
+   or on the branch being left, or makes Pi reject the person's prompt; any
+   other message or entry lands on whichever branch is current.
+   `src/primary-session.ts` is the extension's only caller of
+   `pi.sendMessage`/`pi.appendEntry` (`scripts/session-writes.test.mjs` checks
+   this textually). While Pi is busy, or anything is already waiting, nothing
+   is written: messages are refused, entries and held decisions wait and are
+   released in arrival order once Pi can take them. After a `/tree` move,
+   this extension's state belongs to the new branch once restored, and the
+   advisors' output once they are rebuilt; anything earlier is not written to
+   the new branch, and held advice about the conversation left is dropped.
+   After a prompt that never starts a run, held automatic work waits for the
+   person's next prompt or delivery rather than a timeout. The orchestrator
+   holds accepted advice while the primary is busy (still revisable and
+   withdrawable). Held advice never starts a turn of its own: it goes into a
+   run that is going once Pi can take it (the one an automatic compaction
+   continues, or the person's prompt), and otherwise to the inbox.
+   **Known gap:** the prompt-preflight hold starts when this extension's
+   `input` handler runs. Pi runs input handlers in turn and doesn't expose
+   its preflight to extensions, so a slow handler of an extension loaded
+   before this one still leaves a window where a run started by held work
+   makes Pi reject the prompt. Closing it needs a preflight-aware idle signal
+   from Pi.
+   **OMP is not covered:** it keeps the earlier idle-only reading (OMP's
+   `isIdle` is `!isStreaming`), so advice during an OMP compaction still has
+   this race. The Parley project found this (pi-parley 1.9.0); the fix is
+   original to this project (Scott Meyer, MIT).
+
 ## Corrections made after the initial port
 
 Bugs in this port's own wiring, found by running it (the port was written but

@@ -26,7 +26,7 @@ type Review = (text: string, call: (name: string, args?: Record<string, unknown>
 
 // Substitute only the model/session boundary: real batching, tools, state,
 // prompt assembly, resource isolation and host inbox remain in the exercise.
-async function harness(t: TestContext, review: Review, options?: { stop?: PrimaryStopAccess; contextTokens?: number; includePrimaryThinking?: boolean; syncBacklog?: unknown; maxBehind?: number; flushTimeoutMs?: number; flushOnSettled?: boolean; unsupportedContextOnSession?: number; zeroConfig?: boolean; watchdogLines?: string[]; modelRegistry?: AdvisorModelRegistry; failSetModelOnCall?: number; blockSessionCreationOn?: number; activeModel?: ExtensionContext["model"]; activeThinkingLevel?: ExtensionContext["thinkingLevel"]; primary?: { isStreaming(): boolean; isAborting(): boolean; isAutoResumeSuppressed(): boolean; hasQueuedWork?(): boolean } }) {
+async function harness(t: TestContext, review: Review, options?: { stop?: PrimaryStopAccess; contextTokens?: number; includePrimaryThinking?: boolean; syncBacklog?: unknown; maxBehind?: number; flushTimeoutMs?: number; flushOnSettled?: boolean; unsupportedContextOnSession?: number; zeroConfig?: boolean; watchdogLines?: string[]; modelRegistry?: AdvisorModelRegistry; failSetModelOnCall?: number; blockSessionCreationOn?: number; activeModel?: ExtensionContext["model"]; activeThinkingLevel?: ExtensionContext["thinkingLevel"]; primary?: { isStreaming(): boolean; isAborting(): boolean; isAutoResumeSuppressed(): boolean; hasQueuedWork?(): boolean; deferWhileBusy?: OrchestratorHost["deferWhileBusy"]; refuseSend?(): boolean } }) {
   const cwd = await mkdtemp(join(tmpdir(), "advisor-orchestrator-"));
   const agentDir = join(cwd, "agent-config");
   await mkdir(agentDir);
@@ -41,7 +41,11 @@ async function harness(t: TestContext, review: Review, options?: { stop?: Primar
     if (reviewFailures.length > 0) throw new AggregateError(reviewFailures, "Model-boundary test assertions failed");
   });
   const host: OrchestratorHost = {
-    sendCustom: (content, details, options) => { sent.push({ content, details, options }); },
+    sendCustom: (content, details, sendOptions) => {
+      if (options?.primary?.refuseSend?.()) return false;
+      sent.push({ content, details, options: sendOptions });
+      return true;
+    },
     preserveAdvice: note => { inbox.enqueue(note); preserved.resolve(); },
     pendingAdvice: owner => inbox.pendingFor(owner),
     reviseAdvice: (owner, id, note, shortTitle, severity, model) => inbox.revise(owner, id, note, shortTitle, severity, model),
@@ -52,6 +56,7 @@ async function harness(t: TestContext, review: Review, options?: { stop?: Primar
     isAborting: () => options?.primary?.isAborting() ?? false,
     isAutoResumeSuppressed: () => options?.primary?.isAutoResumeSuppressed() ?? false,
     hasQueuedWork: () => options?.primary?.hasQueuedWork?.() ?? false,
+    deferWhileBusy: deliver => options?.primary?.deferWhileBusy?.(deliver) ?? false,
     setStatus: () => {},
   };
   let sessionCount = 0;
@@ -271,7 +276,7 @@ test("a failed review with primary reasoning retries without resending that reas
   await writeFile(join(cwd, "WATCHDOG.yml"), "main: true\nmaxBehind: 1\nadvisors:\n  - name: reviewer\n    includePrimaryThinking: true\n");
   const requests: string[] = [];
   const host: OrchestratorHost = {
-    sendCustom() {}, preserveAdvice() {}, pendingAdvice: () => [],
+    sendCustom: () => true, preserveAdvice() {}, pendingAdvice: () => [],
     reviseAdvice: () => false, withdrawAdvice: () => false,
     currentTool: () => ({ status: "idle", activeCount: 0 }),
     requestStop: () => ({ requested: false, status: "disabled", message: "Not enabled" }),
@@ -355,7 +360,7 @@ test("a late review failure marks the footer without writing to the terminal, an
   // The footer as the extension renders it, sampled only when the orchestrator says status changed.
   const footer = () => formatAdvisorStatusBar({ runtimeEnabled: true, paused: false, advisors: orchestrator.statusOverview() });
   const host: OrchestratorHost = {
-    sendCustom() {}, preserveAdvice() {}, pendingAdvice: () => [],
+    sendCustom: () => true, preserveAdvice() {}, pendingAdvice: () => [],
     reviseAdvice: () => false, withdrawAdvice: () => false,
     currentTool: () => ({ status: "idle", activeCount: 0 }),
     requestStop: () => ({ requested: false, status: "disabled", message: "Not enabled" }),
@@ -427,7 +432,7 @@ test("an advisor that fails to start is reported and listed, not written to the 
   const reported: string[] = [];
   let statusChanges = 0;
   const host: OrchestratorHost = {
-    sendCustom() {}, preserveAdvice() {}, pendingAdvice: () => [],
+    sendCustom: () => true, preserveAdvice() {}, pendingAdvice: () => [],
     reviseAdvice: () => false, withdrawAdvice: () => false,
     currentTool: () => ({ status: "idle", activeCount: 0 }),
     requestStop: () => ({ requested: false, status: "disabled", message: "Not enabled" }),
@@ -624,7 +629,7 @@ test("an OMP child fails closed on stop access and unsupported context hooks", a
   }) as unknown as Awaited<ReturnType<typeof createAgentSession>>;
   };
   const host: OrchestratorHost = {
-    sendCustom: () => {}, preserveAdvice: () => {}, pendingAdvice: () => [],
+    sendCustom: () => true, preserveAdvice: () => {}, pendingAdvice: () => [],
     reviseAdvice: () => false, withdrawAdvice: () => false,
     currentTool: () => ({ status: "idle", activeCount: 0 }),
     requestStop: () => ({ requested: false, status: "disabled", message: "No stop grant" }),
@@ -719,6 +724,131 @@ test("real review tools can withdraw deferred notes before review releases them"
   await reviewing.promise;
   finishReview.resolve();
   assert.equal(await orchestrator.drainForExit(1000), true);
+  assert.deepEqual(inbox.items, []);
+});
+
+for (const runningAfter of [false, true]) {
+  test(`notes held while the primary compacts stay revisable and withdrawable; once it can take them they ${runningAfter ? "go into the run that continues" : "wait in the inbox, starting no turn"}`, async t => {
+    let busy = true;
+    let streaming = false;
+    const waiting: ((branchMoved: boolean) => void)[] = [];
+    let review = 0;
+    const ids: string[] = [];
+    const { orchestrator, inbox, sent } = await harness(t, async (_text, call) => {
+      review++;
+      if (review === 1) {
+        ids.push((await call("advise", { note: "Retry path is untested", severity: "blocker" })).adviceId);
+        ids.push((await call("advise", { note: "Rename the flag", severity: "concern" })).adviceId);
+        return;
+      }
+      const pending = await call("pending_advice");
+      assert.deepEqual(pending.pending.map((note: any) => note.adviceId), ids);
+      assert.equal((await call("revise_advice", { adviceId: ids[0], note: "Retry path fails on timeout" })).changed, true);
+      assert.equal((await call("withdraw_advice", { adviceId: ids[1] })).changed, true);
+    }, {
+      primary: {
+        isStreaming: () => streaming, isAborting: () => false, isAutoResumeSuppressed: () => false,
+        deferWhileBusy: deliver => {
+          if (busy) waiting.push(deliver);
+          return busy;
+        },
+      },
+    });
+
+    update(orchestrator, true);
+    assert.equal(await orchestrator.drainForExit(1000), true);
+    update(orchestrator, true);
+    assert.equal(await orchestrator.drainForExit(1000), true);
+    assert.deepEqual([sent.length, inbox.items.length], [0, 0], "nothing reaches the primary while it compacts");
+
+    busy = false;
+    streaming = runningAfter;
+    for (const deliver of waiting.splice(0)) deliver(false);
+    const delivered = runningAfter ? sent.map(item => item.content) : inbox.items.map(item => item.note);
+    assert.equal(delivered.length, 1);
+    assert.match(delivered[0]!, /Retry path fails on timeout/);
+    assert.equal(runningAfter ? inbox.items.length : sent.length, 0);
+  });
+}
+
+test("a note held across a /tree move is dropped, even if advisors are turned off before Pi can take it", async t => {
+  let release: ((branchMoved: boolean) => void) | undefined;
+  const { orchestrator, inbox, sent } = await harness(t, async (_text, call) => {
+    await call("advise", { note: "Retry path is untested", severity: "blocker" });
+  }, {
+    primary: {
+      isStreaming: () => false, isAborting: () => false, isAutoResumeSuppressed: () => false,
+      deferWhileBusy: deliver => { release ??= deliver; return true; },
+    },
+  });
+  update(orchestrator, true);
+  assert.equal(await orchestrator.drainForExit(1000), true);
+  await orchestrator.disposeAll();
+  release!(true);
+  assert.deepEqual([sent.length, inbox.items.length], [0, 0]);
+});
+
+test("a note held across a /tree move is dropped: it is about a conversation the person left", async t => {
+  let release: ((branchMoved: boolean) => void) | undefined;
+  const { orchestrator, inbox, sent } = await harness(t, async (_text, call) => {
+    await call("advise", { note: "Retry path is untested", severity: "blocker" });
+  }, {
+    primary: {
+      isStreaming: () => false, isAborting: () => false, isAutoResumeSuppressed: () => false,
+      deferWhileBusy: deliver => { release = deliver; return true; },
+    },
+  });
+  update(orchestrator, true);
+  assert.equal(await orchestrator.drainForExit(1000), true);
+  release!(true);
+  assert.deepEqual([sent.length, inbox.items.length], [0, 0]);
+});
+
+test("a note held while the primary compacts goes to the inbox if advisors are turned off before it is delivered", async t => {
+  let release: ((branchMoved: boolean) => void) | undefined;
+  const { orchestrator, inbox, sent } = await harness(t, async (_text, call) => {
+    await call("advise", { note: "Retry path is untested", severity: "blocker" });
+  }, {
+    primary: {
+      isStreaming: () => false, isAborting: () => false, isAutoResumeSuppressed: () => false,
+      deferWhileBusy: deliver => { release ??= deliver; return true; },
+    },
+  });
+  update(orchestrator, true);
+  assert.equal(await orchestrator.drainForExit(1000), true);
+  await orchestrator.disposeAll();
+  release!(false);
+  assert.equal(sent.length, 0, "a retired roster starts no turn");
+  assert.deepEqual(inbox.items.map(note => note.note), ["Retry path is untested"]);
+});
+
+test("a blocker the primary refuses is held and delivered once into a run, and is not counted as delivered before then", async t => {
+  let refuse = true;
+  let streaming = false;
+  let asks = 0;
+  let release: ((branchMoved: boolean) => void) | undefined;
+  const { orchestrator, inbox, sent } = await harness(t, async (_text, call) => {
+    await call("advise", { note: "Retry path is untested", severity: "blocker" });
+  }, {
+    primary: {
+      isStreaming: () => streaming, isAborting: () => false, isAutoResumeSuppressed: () => false,
+      refuseSend: () => refuse,
+      // Not busy when routing asks; the send is refused because Pi became busy in between.
+      deferWhileBusy: deliver => {
+        if (!refuse || ++asks === 1) return false;
+        release = deliver;
+        return true;
+      },
+    },
+  });
+  update(orchestrator, true);
+  assert.equal(await orchestrator.drainForExit(1000), true);
+  assert.deepEqual([sent.length, inbox.items.length], [0, 0]);
+  refuse = false;
+  streaming = true;
+  release!(false);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0]!.content, /Retry path is untested/);
   assert.deepEqual(inbox.items, []);
 });
 

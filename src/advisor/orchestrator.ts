@@ -250,7 +250,8 @@ export interface AdvisorStatusOverviewItem {
 }
 
 export interface OrchestratorHost {
-  sendCustom(content: string, details: unknown, opts: { deliverAs: "steer"; triggerTurn?: boolean }): void;
+  /** Returns false when the host refused it and nothing reached the primary. */
+  sendCustom(content: string, details: unknown, opts: { deliverAs: "steer"; triggerTurn?: boolean }): boolean;
   preserveAdvice(note: PendingAdvisorNote): void;
   pendingAdvice(advisor: string | undefined): PendingAdvisorNote[];
   reviseAdvice(advisor: string | undefined, adviceId: string, note: string, shortTitle?: string, severity?: AdvisorSeverity, model?: string): boolean;
@@ -259,6 +260,13 @@ export interface OrchestratorHost {
   requestStop(advisor: string | undefined, targetId: string, reason: string, model?: string): StopRequestResult;
   isStreaming(): boolean;
   isAborting(): boolean;
+  /**
+   * Holds a delivery while the primary cannot safely take a message: Pi is
+   * compacting, moving the session tree, or preparing a run. Returns false
+   * when nothing needs to wait. Otherwise the host calls `deliver` once Pi can
+   * take it, saying whether the session moved to another branch meanwhile.
+   */
+  deferWhileBusy?(deliver: (branchMoved: boolean) => void): boolean;
   /** Who provides a tool ("built-in" or an extension/package name), when the host knows. */
   toolSource?(toolName: string): string | undefined;
   /** The host's own collapsed preview of a finished tool result, when it has one. */
@@ -306,6 +314,10 @@ export class AdvisorOrchestrator {
    *  for the `"advisor"` key so nits from different advisors batch into one
    *  `<advisory>` block. */
   #asideQueue: PendingAdvisorNote[] = [];
+  /** Notes waiting out a host that cannot take a message; see #deferWhileHostBusy. */
+  #heldWhileBusy: PendingAdvisorNote[] = [];
+  /** Between disposeAll and the next start: this roster may not start or steer primary turns. */
+  #retired = false;
   #asideFlushScheduled = false;
   #syncBacklog: SyncBacklogConfig = BACKLOG_CATCHUP_DEFAULT;
   #immuneTurns: number = ADVISOR_IMMUNE_TURNS_DEFAULT;
@@ -491,6 +503,7 @@ export class AdvisorOrchestrator {
     activeThinkingLevel: ThinkingLevel | undefined = ctx.thinkingLevel,
   ): Promise<void> {
     await this.disposeAll();
+    this.#retired = false;
     this.#noModelAdvisors = [];
     this.#syncBacklog = configs.syncBacklog ?? BACKLOG_CATCHUP_DEFAULT;
     this.#immuneTurns = configs.immuneTurns ?? ADVISOR_IMMUNE_TURNS_DEFAULT;
@@ -775,6 +788,9 @@ export class AdvisorOrchestrator {
   }
 
   async disposeAll(): Promise<void> {
+    // Held advice stays held: once Pi can take it, it goes to the person's
+    // inbox, or is dropped if it is about a branch they left.
+    this.#retired = true;
     const retiring = this.#advisors;
     this.#advisors = [];
     for (const advisor of retiring) {
@@ -1230,17 +1246,26 @@ export class AdvisorOrchestrator {
     };
   }
 
+  /** Notes accepted but not yet handed to the host stay the advisor's to revise or withdraw. */
   #pendingAccess(sourceName: string | undefined): PendingAdviceAccess {
+    const queues = () => [this.#heldWhileBusy, this.#asideQueue];
+    const find = (adviceId: string) => {
+      for (const queue of queues()) {
+        const index = queue.findIndex(item => item.adviceId === adviceId && item.advisor === sourceName);
+        if (index >= 0) return { queue, index };
+      }
+      return undefined;
+    };
     return {
       list: () => [
-        ...this.#asideQueue.filter(note => note.advisor === sourceName).map(note => ({ ...note })),
+        ...queues().flatMap(queue => queue.filter(note => note.advisor === sourceName).map(note => ({ ...note }))),
         ...this.#host.pendingAdvice(sourceName),
       ],
       revise: (adviceId, note, shortTitle, severity, model) => {
-        const index = this.#asideQueue.findIndex(item => item.adviceId === adviceId && item.advisor === sourceName);
-        if (index < 0) return this.#host.reviseAdvice(sourceName, adviceId, note, shortTitle, severity, model);
-        this.#asideQueue[index] = {
-          ...this.#asideQueue[index]!,
+        const found = find(adviceId);
+        if (!found) return this.#host.reviseAdvice(sourceName, adviceId, note, shortTitle, severity, model);
+        found.queue[found.index] = {
+          ...found.queue[found.index]!,
           note,
           ...(shortTitle !== undefined ? { shortTitle: shortTitle || undefined } : {}),
           ...(severity !== undefined ? { severity } : {}),
@@ -1250,9 +1275,9 @@ export class AdvisorOrchestrator {
         return true;
       },
       withdraw: adviceId => {
-        const index = this.#asideQueue.findIndex(item => item.adviceId === adviceId && item.advisor === sourceName);
-        if (index < 0) return this.#host.withdrawAdvice(sourceName, adviceId);
-        this.#asideQueue.splice(index, 1);
+        const found = find(adviceId);
+        if (!found) return this.#host.withdrawAdvice(sourceName, adviceId);
+        found.queue.splice(found.index, 1);
         return true;
       },
     };
@@ -1280,15 +1305,6 @@ export class AdvisorOrchestrator {
 
   #routeAdvice(sourceName: string | undefined, advice: PendingAdvisorNote): void {
     const { note, severity } = advice;
-    const channel = this.#deliveryChannel(severity);
-
-    if (DEBUG) {
-      console.error(
-        `[advisor:debug] route advisor=${sourceName ?? "default"} severity=${severity ?? "nit"} -> channel=${channel} ` +
-          `(streaming=${this.#host.isStreaming()} preserveOnly=${this.#preserveOnly} immune=${this.#isImmuneTurnActive()}) note=${JSON.stringify(note.slice(0, 120))}`,
-      );
-    }
-
     const advisor = this.#advisors.find(candidate => candidate.sourceName === sourceName);
     const noteRecord: PendingAdvisorNote = {
       ...advice,
@@ -1297,6 +1313,17 @@ export class AdvisorOrchestrator {
       // fallback labels legacy/restored state that predates model provenance.
       ...(!advice.model && advisor ? { model: this.#modelLabel(advisor) } : {}),
     };
+    // Even preserving writes a session entry, so nothing touches the primary
+    // until Pi can take it.
+    if (this.#deferWhileHostBusy([noteRecord])) return;
+    const channel = this.#deliveryChannel(severity);
+
+    if (DEBUG) {
+      console.error(
+        `[advisor:debug] route advisor=${sourceName ?? "default"} severity=${severity ?? "nit"} -> channel=${channel} ` +
+          `(streaming=${this.#host.isStreaming()} preserveOnly=${this.#preserveOnly} immune=${this.#isImmuneTurnActive()}) note=${JSON.stringify(note.slice(0, 120))}`,
+      );
+    }
 
     if (this.#paused) {
       this.#host.preserveAdvice(noteRecord);
@@ -1311,10 +1338,19 @@ export class AdvisorOrchestrator {
       return;
     }
     // "steer"
-    this.#recordInterruptDelivered();
     const content = formatAdvisorBatchContent([noteRecord]);
-    this.#host.sendCustom(content, { notes: [noteRecord] }, { deliverAs: "steer", triggerTurn: true });
+    if (!this.#host.sendCustom(content, { notes: [noteRecord] }, { deliverAs: "steer", triggerTurn: true })) {
+      this.#refused([noteRecord]);
+      return;
+    }
+    this.#recordInterruptDelivered();
     this.markNotesStreamed([noteRecord]);
+  }
+
+  /** Nothing was handed over: wait for the host if it is busy, otherwise keep the notes for the person. */
+  #refused(notes: readonly PendingAdvisorNote[]): void {
+    if (this.#deferWhileHostBusy(notes)) return;
+    for (const note of notes) this.#host.preserveAdvice(note);
   }
 
   #enqueueAside(note: PendingAdvisorNote): void {
@@ -1326,6 +1362,7 @@ export class AdvisorOrchestrator {
       if (this.#paused || this.#asideQueue.length === 0) return;
       const queued = this.#asideQueue;
       this.#asideQueue = [];
+      if (this.#deferWhileHostBusy(queued)) return;
       // The primary can finish or be stopped after enqueue but before handoff.
       // Recheck preservation without upgrading an aside into an interruption.
       const notes = queued.filter(note => {
@@ -1335,9 +1372,38 @@ export class AdvisorOrchestrator {
       });
       if (notes.length === 0) return;
       const content = formatAdvisorBatchContent(notes);
-      this.#host.sendCustom(content, { notes }, { deliverAs: "steer" });
+      if (!this.#host.sendCustom(content, { notes }, { deliverAs: "steer" })) {
+        this.#refused(notes);
+        return;
+      }
       this.markNotesStreamed(notes);
     });
+  }
+
+  /**
+   * Waits out a host that cannot take a message (a compaction, a /tree move,
+   * a run or prompt still starting). Advice that waited never starts a turn
+   * of its own: if a run is going once Pi can take it (the run an automatic
+   * compaction continues, the person's prompt), it is routed into that run;
+   * otherwise it goes to the inbox. Advice about a branch the person has since
+   * left is dropped: it describes a conversation they are no longer in.
+   */
+  #deferWhileHostBusy(notes: readonly PendingAdvisorNote[]): boolean {
+    const held = notes.map(note => ({ advisor: note.advisor, adviceId: note.adviceId }));
+    const deferred = this.#host.deferWhileBusy?.(branchMoved => {
+      for (const { advisor, adviceId } of held) {
+        // Taken as it is now: revised in place, or gone if withdrawn.
+        const index = this.#heldWhileBusy.findIndex(note => note.adviceId === adviceId && note.advisor === advisor);
+        if (index < 0) continue;
+        const [note] = this.#heldWhileBusy.splice(index, 1);
+        if (branchMoved) continue;
+        // A retired roster never starts or steers a turn; its accepted advice is kept for the person.
+        if (this.#retired || !this.#host.isStreaming()) this.#host.preserveAdvice(note!);
+        else this.#routeAdvice(note!.advisor, note!);
+      }
+    }) ?? false;
+    if (deferred) this.#heldWhileBusy.push(...notes);
+    return deferred;
   }
 
   markNotesStreamed(notes: readonly (AdvisorNote & { adviceId?: string })[]): void {
