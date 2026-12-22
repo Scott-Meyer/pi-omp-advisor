@@ -766,10 +766,19 @@ export default function (pi: ExtensionAPI) {
   }
 
   pi.on("before_agent_start", event => {
-    // The system prompt leads every request's cached prefix, so once added it
-    // stays: dropping it while paused would re-send the whole conversation.
-    if ((!advisorContextIncluded && !isActive() && !advisorContextNeeded) || event.systemPrompt.includes(ADVISOR_PRIMARY_CONTEXT)) return;
+    // Once added it stays: a prompt change can cost the provider's cached conversation.
+    if (!advisorContextIncluded && !isActive() && !advisorContextNeeded) return;
     advisorContextIncluded = true;
+    // As a section, Pi can append later prompt changes (ours or anyone's) after
+    // the cached conversation. Returning a whole `systemPrompt` instead makes Pi
+    // rewrite the head of every request when any part of the prompt changes.
+    const options = (event as { systemPromptOptions?: { sections?: Record<string, string> } }).systemPromptOptions;
+    if (options?.sections) {
+      options.sections.advisor = ADVISOR_PRIMARY_CONTEXT;
+      return;
+    }
+    // OMP, and Pi from before prompt sections.
+    if (event.systemPrompt.includes(ADVISOR_PRIMARY_CONTEXT)) return;
     return { systemPrompt: `${event.systemPrompt}\n\n${ADVISOR_PRIMARY_CONTEXT}` };
   });
 

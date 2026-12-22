@@ -18,7 +18,7 @@ check() { # scenario expected-json-predicate description
   : > "$REQUEST_LOG"
   node "$HERE/fake-openai-server.mjs" & local server=$!
   sleep 0.5
-  printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s/v1","api":"openai-completions","apiKey":"x","models":[{"id":"fake","contextWindow":40000}]}}}\n' "$PORT" > "$PI_CODING_AGENT_DIR/models.json"
+  printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s/v1","api":"openai-completions","apiKey":"x","models":[{"id":"fake","contextWindow":40000,"compat":{"supportsMidConvoSystemMessages":true}}]}}}\n' "$PORT" > "$PI_CODING_AGENT_DIR/models.json"
   # auto-compact: review each turn shortly after it ends, not at settlement, so
   # the advice lands while Pi compacts inside the run.
   case $scenario in auto-compact|midrun-compact) printf 'maxBehind: 1\nflushOnSettled: false\nflushTimeoutMs: 150\n' > "$W/proj/WATCHDOG.yml" ;; esac
@@ -26,7 +26,7 @@ check() { # scenario expected-json-predicate description
   ( cd "$W/proj" && pi -p --provider fake --model fake "hello" > "$W/first.out" 2>&1 )
   local session; session=$(ls "$PI_CODING_AGENT_DIR"/sessions/*/*.jsonl | head -1)
   # One held advisory, persisted exactly as the extension stores it at rest.
-  case $scenario in compact|tree|auto-compact|midrun-compact) ;; *) node -e '
+  case $scenario in compact|tree|auto-compact|midrun-compact|prompt-cache) ;; *) node -e '
     const fs = require("fs"); const [file, paused] = process.argv.slice(1);
     const parentId = JSON.parse(fs.readFileSync(file, "utf8").trim().split("\n").at(-1)).id;
     fs.appendFileSync(file, JSON.stringify({ type: "custom", customType: "pi-omp-advisor-inbox", id: "seed0001", parentId,
@@ -36,7 +36,10 @@ check() { # scenario expected-json-predicate description
   esac
   : > "$REQUEST_LOG"
   local result
-  result=$(cd "$W/proj" && node "$HERE/inbox-probe.mjs" "$session" "$scenario" "$REQUEST_LOG" 2>"$W/pi.err")
+  case $scenario in
+    prompt-cache) result=$(cd "$W/proj" && node "$HERE/prompt-cache-probe.mjs" "$W" "$REQUEST_LOG" 2>"$W/pi.err") ;;
+    *) result=$(cd "$W/proj" && node "$HERE/inbox-probe.mjs" "$session" "$scenario" "$REQUEST_LOG" 2>"$W/pi.err") ;;
+  esac
   kill "$server" 2>/dev/null || true
   if node -e "const r=JSON.parse(process.argv[1]); process.exit(($predicate)(r) ? 0 : 1)" "$result"; then
     echo "ok   $scenario: $description"
@@ -67,6 +70,8 @@ ADVISOR_ADVISE=blocker ADVISOR_DELAY_MS=1500 SUMMARY_DELAY_MS=2500 PRIMARY_PROMP
 MIDRUN_TOOL=1 ADVISOR_ADVISE=blocker ADVISOR_DELAY_MS=1500 SUMMARY_DELAY_MS=2500 PRIMARY_PROMPT_TOKENS=30000 PROBE_MS=14000 \
   check midrun-compact 'r => r.adviceDuringSummary && r.compacted && !r.inboxHasNote && r.requests.find(q => q.includes("NOTE"))?.[0] === "SUMMARY"' \
   "a blocker that arrives while Pi compacts between turns of a run goes into that run once it continues"
+check prompt-cache 'r => r.primaryRequests === 3 && r.advisorReviewed && r.advisorExplained && r.extendsPrevious.every(Boolean)' \
+  "with the advisor on, a system prompt change keeps the provider's cached conversation"
 
 if [ "${RUN_TUI:-}" = 1 ]; then # needs Python with pexpect
   if python3 "$HERE/tui-error-probe.py" "$REPO" "$HERE"; then :; else failures=$((failures + 1)); fi
