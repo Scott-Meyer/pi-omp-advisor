@@ -266,7 +266,7 @@ the same settings entry works on every machine.
 
 ```bash
 pi install npm:pi-omp-advisor
-pi install git:github.com/Scott-Meyer/pi-omp-advisor@v0.5.2
+pi install git:github.com/Scott-Meyer/pi-omp-advisor@v0.8.0
 ```
 
 Prereleases publish to the `next` channel. `pi install npm:pi-omp-advisor@next`
