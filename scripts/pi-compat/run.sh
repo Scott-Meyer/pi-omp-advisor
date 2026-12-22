@@ -26,7 +26,7 @@ check() { # scenario expected-json-predicate description
   ( cd "$W/proj" && pi -p --provider fake --model fake "hello" > "$W/first.out" 2>&1 )
   local session; session=$(ls "$PI_CODING_AGENT_DIR"/sessions/*/*.jsonl | head -1)
   # One held advisory, persisted exactly as the extension stores it at rest.
-  case $scenario in compact|tree|auto-compact|midrun-compact|prompt-cache) ;; *) node -e '
+  case $scenario in compact|tree|auto-compact|midrun-compact|prompt-cache|advisor-instructions) ;; *) node -e '
     const fs = require("fs"); const [file, paused] = process.argv.slice(1);
     const parentId = JSON.parse(fs.readFileSync(file, "utf8").trim().split("\n").at(-1)).id;
     fs.appendFileSync(file, JSON.stringify({ type: "custom", customType: "pi-omp-advisor-inbox", id: "seed0001", parentId,
@@ -37,7 +37,7 @@ check() { # scenario expected-json-predicate description
   : > "$REQUEST_LOG"
   local result
   case $scenario in
-    prompt-cache) result=$(cd "$W/proj" && node "$HERE/prompt-cache-probe.mjs" "$W" "$REQUEST_LOG" 2>"$W/pi.err") ;;
+    prompt-cache|advisor-instructions) result=$(cd "$W/proj" && node "$HERE/prompt-cache-probe.mjs" "$W" "$REQUEST_LOG" 2>"$W/pi.err") ;;
     *) result=$(cd "$W/proj" && node "$HERE/inbox-probe.mjs" "$session" "$scenario" "$REQUEST_LOG" 2>"$W/pi.err") ;;
   esac
   kill "$server" 2>/dev/null || true
@@ -70,8 +70,10 @@ ADVISOR_ADVISE=blocker ADVISOR_DELAY_MS=1500 SUMMARY_DELAY_MS=2500 PRIMARY_PROMP
 MIDRUN_TOOL=1 ADVISOR_ADVISE=blocker ADVISOR_DELAY_MS=1500 SUMMARY_DELAY_MS=2500 PRIMARY_PROMPT_TOKENS=30000 PROBE_MS=14000 \
   check midrun-compact 'r => r.adviceDuringSummary && r.compacted && !r.inboxHasNote && r.requests.find(q => q.includes("NOTE"))?.[0] === "SUMMARY"' \
   "a blocker that arrives while Pi compacts between turns of a run goes into that run once it continues"
-check prompt-cache 'r => r.primaryRequests === 3 && r.advisorReviewed && r.advisorExplained && r.extendsPrevious.every(Boolean)' \
+check prompt-cache 'r => r.primaryRequests === 3 && r.advisorExplained && r.extendsPrevious.every(Boolean)' \
   "with the advisor on, a system prompt change keeps the provider's cached conversation"
+ADVISOR_ADVISE=nit check advisor-instructions 'r => r.advisorRequests > 3 && r.advisorInstructed && r.advisorExtendsPrevious.every(Boolean)' \
+  "every advisor request opens with its instructions and extends the one before"
 
 if [ "${RUN_TUI:-}" = 1 ]; then # needs Python with pexpect
   if python3 "$HERE/tui-error-probe.py" "$REPO" "$HERE"; then :; else failures=$((failures + 1)); fi

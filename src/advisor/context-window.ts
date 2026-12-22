@@ -304,14 +304,33 @@ function withoutFailedProviderExchanges(messages: AgentMessage[]): AgentMessage[
   return retained;
 }
 
-/** Install on the advisor only, using whichever public per-request hook the host exposes. */
-export function installAdvisorContextWindow(agent: Agent, requestedTokens?: number, handover?: () => string | undefined): {
+const isSystem = (message: AgentMessage): boolean => (message as { role: string }).role === "system";
+
+/**
+ * Install on the advisor only, using whichever public per-request hook the host exposes.
+ *
+ * `systemPrompt` is the advisor session's full prompt. Since 0.86, Pi keeps the
+ * prompt in the transcript, written there when a run starts through the
+ * session. Reviews prompt the Agent directly, so theirs never was: the advisor
+ * worked without instructions until its first tool call, then got them midway.
+ * Here each request is given the prompt at its head, where it also stays
+ * cached, and the transcript's own copies are left out.
+ */
+export function installAdvisorContextWindow(agent: Agent, requestedTokens?: number, handover?: () => string | undefined, systemPrompt?: () => string): {
   window: AdvisorContextWindow;
   readonly interrupted: boolean;
   trimRetainedHistory(): void;
   dispose(): void;
 } {
   const window = new AdvisorContextWindow(requestedTokens);
+  // Older Pi and OMP send the prompt themselves, outside the transcript.
+  const promptIsOurs = "transformContext" in agent && Boolean(systemPrompt?.()) && !agent.state.systemPrompt;
+  const promptHead = (): AgentMessage[] => promptIsOurs
+    ? [{
+        role: "system", content: systemPrompt!(), timestamp: 0,
+        toolsAdded: agent.state.tools.map(({ name, description, parameters }) => ({ name, description, parameters })),
+      } as unknown as AgentMessage]
+    : [];
   let runSignal: AbortSignal | undefined;
   let runStart = agent.state.messages.length;
   // The advisor's earlier note is shown when its history was reset — before,
@@ -346,7 +365,7 @@ export function installAdvisorContextWindow(agent: Agent, requestedTokens?: numb
     }
   });
   const fixedTokens = (providerContext?: ProviderContextLike) => {
-    const rawPrompt = providerContext?.systemPrompt ?? agent.state.systemPrompt;
+    const rawPrompt = providerContext?.systemPrompt ?? (promptIsOurs ? systemPrompt!() : agent.state.systemPrompt);
     const prompt = Array.isArray(rawPrompt) ? rawPrompt.join("\n") : rawPrompt;
     const sourceTools = providerContext?.tools ?? agent.state.tools;
     // OMP's provider-context tool wrappers contain runner/session backrefs that
@@ -362,8 +381,11 @@ export function installAdvisorContextWindow(agent: Agent, requestedTokens?: numb
     });
     return Math.ceil((prompt.length + JSON.stringify(tools).length) / 4) + 256 + handoverReserve();
   };
-  const trim = (messages: AgentMessage[], currentStart?: number, fixed = fixedTokens()) =>
-    window.trim(messages, fixed, agent.state.model?.contextWindow ?? 0, currentStart);
+  const trim = (messages: AgentMessage[], currentStart?: number, fixed = fixedTokens()) => {
+    // System messages are budgeted as the fixed prompt, not as conversation.
+    const start = currentStart === undefined ? undefined : currentStart - messages.slice(0, currentStart).filter(isSystem).length;
+    return window.trim(messages.filter(message => !isSystem(message)), fixed, agent.state.model?.contextWindow ?? 0, start);
+  };
 
   const hasPiTransform = "transformContext" in agent;
   const priorTransform = agent.transformContext;
@@ -379,7 +401,7 @@ export function installAdvisorContextWindow(agent: Agent, requestedTokens?: numb
       const transformedCurrentStart = window.lastCurrentStart;
       const transformed = priorTransform ? await priorTransform.call(agent, retained, signal) : retained;
       const view = trim(transformed, transformedCurrentStart);
-      return [noticeFor(window), ...view];
+      return [...promptHead(), noticeFor(window), ...view];
     };
     agent.transformContext = transform;
   } else {

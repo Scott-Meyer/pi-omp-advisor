@@ -166,7 +166,7 @@ function advisorToolModelLabel(session: AdvisorSession, toolCallId: string): str
 
 function installAdvisorMemoryOrDispose(session: AdvisorSession, contextTokens?: number, handover?: () => string | undefined) {
   try {
-    return installAdvisorContextWindow(session.agent, contextTokens, handover);
+    return installAdvisorContextWindow(session.agent, contextTokens, handover, () => session.systemPrompt);
   } catch (err) {
     session.dispose();
     throw err;

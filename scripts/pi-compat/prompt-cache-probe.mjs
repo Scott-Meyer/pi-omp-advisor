@@ -28,10 +28,16 @@ setTimeout(() => child.kill(), 20_000).unref();
 await new Promise(resolve => child.on("exit", resolve));
 
 const all = readFileSync(requestLog, "utf8").trim().split("\n").map(line => JSON.parse(line));
+const extendsPrevious = requests => requests.slice(1).map((messages, i) => requests[i].every((message, j) => JSON.stringify(message) === JSON.stringify(messages[j])));
+const advisor = all.filter(request => request.advisor).map(request => request.messages);
+const instructions = messages => messages.flatMap((message, i) => JSON.stringify(message.content).includes("You are an advisor shadowing") ? [i] : []);
 const primary = all.filter(request => !request.advisor && !request.summary).map(request => request.messages);
 console.log(JSON.stringify({
   primaryRequests: primary.length,
-  advisorReviewed: all.some(request => request.advisor),
+  advisorRequests: advisor.length,
+  // Every request opens with the advisor's instructions, once.
+  advisorInstructed: advisor.every(messages => instructions(messages).join() === "0"),
+  advisorExtendsPrevious: extendsPrevious(advisor),
   advisorExplained: JSON.stringify(primary[0]).includes("separate AI advisor"),
-  extendsPrevious: primary.slice(1).map((messages, i) => primary[i].every((message, j) => JSON.stringify(message) === JSON.stringify(messages[j]))),
+  extendsPrevious: extendsPrevious(primary),
 }));
