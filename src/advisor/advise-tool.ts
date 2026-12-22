@@ -5,8 +5,8 @@ import { Type } from "typebox";
 import { AdviseState, type AdvisorSeverity, type PendingAdviceAccess, type PendingAdvisorNote } from "./advise-logic.ts";
 import type { PrimaryStopAccess } from "./primary-stop.ts";
 import { makeStopTools } from "./stop-tools.ts";
+import adviseDescription from "../prompts/advise-tool.ts";
 
-const adviseDescription = new URL("../prompts/advise-tool.md", import.meta.url);
 export const ADVISOR_COMMUNICATION_TOOLS = ["advise", "update_advice", "pending_advice", "revise_advice", "withdraw_advice"] as const;
 
 const adviseSeverity = StringEnum(["nit", "concern", "blocker"] as const, {
@@ -36,13 +36,11 @@ export async function makeAdviseTool(
   forgetNote: (note: string) => void = () => {},
   currentModel: (toolCallId: string) => string | undefined = () => undefined,
 ): Promise<{ tool: ReturnType<typeof defineTool>; controlTools: ReturnType<typeof defineTool>[]; state: AdviseState }> {
-  const fs = await import("node:fs/promises");
-  const description = await fs.readFile(adviseDescription, "utf8");
   const state = existingState ?? new AdviseState(onAdvice, pendingAccess);
   const tool = defineTool({
     name: "advise",
     label: "Advise",
-    description,
+    description: adviseDescription,
     parameters: Type.Object({
       note: Type.String({ description: "One concrete piece of advice for the agent you are watching. Terse, specific, actionable." }),
       severity: Type.Optional(adviseSeverity),

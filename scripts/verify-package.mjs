@@ -1,10 +1,9 @@
 #!/usr/bin/env node
 /**
- * Guards the one packaging failure that is invisible from a checkout: the
- * extension loads its prompts at runtime via
- * `new URL("../prompts/....md", import.meta.url)`, so if a `files` whitelist or
- * `.gitignore` change drops them, everything keeps working locally and the
- * published package is broken. Also asserts tests never ship.
+ * Guards packaging failures that are invisible from a checkout: if a `files`
+ * whitelist or `.gitignore` change drops a source file, everything keeps
+ * working locally and the published package is broken. Also asserts tests
+ * never ship.
  *
  * Run: npm run verify:package
  */
@@ -15,10 +14,10 @@ const REQUIRED = [
   "src/index.ts",
   "src/advisor/context-window.ts",
   "src/advisor/primary-interruption.ts",
-  "src/prompts/system.md",
-  "src/prompts/advise-tool.md",
-  "src/prompts/active-repo-watchdog.md",
-  "src/prompts/context-files.md",
+  "src/prompts/system.ts",
+  "src/prompts/advise-tool.ts",
+  "src/prompts/active-repo-watchdog.ts",
+  "src/prompts/context-files.ts",
   "src/prompts/ATTRIBUTION.md",
   "LICENSE",
   "PROVENANCE.md",

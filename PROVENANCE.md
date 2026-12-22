@@ -19,10 +19,10 @@ The historical upstream baselines are preserved for comparison in
 structure with small explicit clarifications. See `src/prompts/ATTRIBUTION.md`
 for copyright attribution.
 
-- `src/prompts/system.md` ← `src/prompts/advisor/system.md`
-- `src/prompts/advise-tool.md` ← `src/prompts/advisor/advise-tool.md`
-- `src/prompts/active-repo-watchdog.md` ← `src/prompts/advisor/active-repo-watchdog.md`
-- `src/prompts/context-files.md` ← `src/prompts/advisor/context-files.md`
+- `src/prompts/system.ts` ← `src/prompts/advisor/system.md`
+- `src/prompts/advise-tool.ts` ← `src/prompts/advisor/advise-tool.md`
+- `src/prompts/active-repo-watchdog.ts` ← `src/prompts/advisor/active-repo-watchdog.md`
+- `src/prompts/context-files.ts` ← `src/prompts/advisor/context-files.md`
 
 The following files are ports, with the deviations below, rewritten against
 pi's SDK types and primitives (`@earendil-works/pi-coding-agent`,

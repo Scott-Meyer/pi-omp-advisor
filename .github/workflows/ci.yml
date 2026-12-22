@@ -27,9 +27,7 @@ jobs:
       - name: Test
         run: npm test
 
-      # Guards the failure mode that would break the published package while
-      # working perfectly from a checkout: the extension loads its prompts at
-      # runtime via `new URL("../prompts/....md", import.meta.url)`, so a `files`
-      # whitelist or ignore-rule change that drops them is invisible locally.
+      # A `files` whitelist or ignore-rule change that drops a source file breaks
+      # the published package while working perfectly from a checkout.
       - name: Verify runtime assets are packaged
         run: npm run verify:package

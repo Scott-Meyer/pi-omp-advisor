@@ -9,14 +9,14 @@ MIT licensed:
     Copyright (c) 2025-2026 Can Bölük
     Copyright (c) 2026 Stencil Labs, Inc.
 
-`system.md` and `advise-tool.md` have been rewritten to follow human-to-human
+`system.ts` and `advise-tool.ts` have been rewritten to follow human-to-human
 context principles (`ai-writing`): stripping upstream RFC 2119 prohibitions
 and prescriptive command templates, providing visual canvas mental models
 (cards, headlines, inbox widgets), and supporting streamlined `advise` and
 `update_advice` contracts with ambient queue metadata. Historical upstream
 baselines are preserved as `system.backup.md` and `advise-tool.backup.md`.
 
-`context-files.md` and `active-repo-watchdog.md` retain their upstream
+`context-files.ts` and `active-repo-watchdog.ts` retain their upstream
 structure with small explicit clarifications. All modifications are copyright
 Scott Meyer, MIT.
 

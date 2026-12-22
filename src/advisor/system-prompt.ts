@@ -9,19 +9,18 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import activeRepoWatchdogPrompt from "../prompts/active-repo-watchdog.ts";
+import contextFilesPrompt from "../prompts/context-files.ts";
+import notebookPrompt from "../prompts/notebook.ts";
+import systemPrompt from "../prompts/system.ts";
 
-const PROMPTS_DIR = new URL("../prompts/", import.meta.url);
 
-async function readPrompt(name: string): Promise<string> {
-  return fs.readFile(new URL(name, PROMPTS_DIR), "utf8");
-}
-
-/** `{{relativeRepoRoot}}` substitution for active-repo-watchdog.md. */
+/** `{{relativeRepoRoot}}` substitution for active-repo-watchdog.ts. */
 function renderActiveRepoWatchdogPrompt(template: string, relativeRepoRoot: string): string {
   return template.replaceAll("{{relativeRepoRoot}}", () => relativeRepoRoot).trim();
 }
 
-/** `{{#each contextFiles}}...{{/each}}` substitution for context-files.md. */
+/** `{{#each contextFiles}}...{{/each}}` substitution for context-files.ts. */
 function renderContextFilesPrompt(template: string, contextFiles: readonly { path: string; content: string }[]): string | undefined {
   if (contextFiles.length === 0) return undefined;
   const match = template.match(/\{\{#each contextFiles\}\}([\s\S]*?)\{\{\/each\}\}/);
@@ -77,24 +76,22 @@ export interface BuildAdvisorSystemPromptOptions {
 }
 
 /**
- * Build one advisor's full system prompt: bundled `system.md`,
+ * Build one advisor's full system prompt: `prompts/system.ts`,
  * then (if applicable) the active-repo-watchdog attention block, then
  * project context files, then any discovered `WATCHDOG.md` attention
  * blocks, then shared + per-advisor instructions.
  */
 export async function buildAdvisorSystemPrompt(opts: BuildAdvisorSystemPromptOptions): Promise<string> {
-  const parts: string[] = [(await readPrompt("system.md")).trim()];
-  if (opts.notebook) parts.push((await readPrompt("notebook.md")).trim());
+  const parts: string[] = [systemPrompt.trim()];
+  if (opts.notebook) parts.push(notebookPrompt.trim());
 
   const activeRepoRoot = await detectActiveRepoRoot(opts.cwd);
   if (activeRepoRoot) {
-    const template = await readPrompt("active-repo-watchdog.md");
-    parts.push(renderActiveRepoWatchdogPrompt(template, activeRepoRoot));
+    parts.push(renderActiveRepoWatchdogPrompt(activeRepoWatchdogPrompt, activeRepoRoot));
   }
 
   if (opts.contextFiles && opts.contextFiles.length > 0) {
-    const template = await readPrompt("context-files.md");
-    const rendered = renderContextFilesPrompt(template, opts.contextFiles);
+    const rendered = renderContextFilesPrompt(contextFilesPrompt, opts.contextFiles);
     if (rendered) parts.push(rendered);
   }
 
