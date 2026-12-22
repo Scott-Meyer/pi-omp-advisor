@@ -101,3 +101,15 @@ test("renders restored messages without structured note details", () => {
   assert.match(text, /Advisor/u);
   assert.match(text, /legacy advisor message/u);
 });
+
+test("a card follows a theme change and a resize", () => {
+  let mark = "A";
+  const theme = { ...plainTheme, bg: (_color: string, text: string) => `${mark}${text}` } as unknown as Theme;
+  const component = renderAdvisorMessage({ notes: [{ severity: "nit", note: "Only note" }] }, "", { expanded: false }, theme)!;
+  assert.match(component.render(60).join("\n"), /│A Only note/u);
+
+  mark = "B";
+  component.invalidate(); // what Pi does when the theme changes
+  assert.match(component.render(60).join("\n"), /│B Only note/u);
+  assert.ok(component.render(40).every(line => visibleWidth(line) <= 41));
+});

@@ -66,12 +66,21 @@ class AdvisorMessageCard implements Component {
     private readonly theme: Theme,
   ) {}
 
+  // Pi renders every card in the transcript on every frame, so a long session
+  // would re-wrap hundreds of them per keystroke. The notes never change, and
+  // Pi invalidates on a theme change, so width is the only key.
+  #cached: { width: number; lines: string[] } | undefined;
+
   invalidate(): void {
-    // Styling and wrapping are computed from the current theme and width on
-    // every render, so there is no cached state to invalidate.
+    this.#cached = undefined;
   }
 
   render(width: number): string[] {
+    if (this.#cached?.width !== width) this.#cached = { width, lines: this.#layout(width) };
+    return [...this.#cached.lines];
+  }
+
+  #layout(width: number): string[] {
     if (width <= 0) return [];
     if (width < 8) return [truncateToWidth("Advisor", width, "")];
 
