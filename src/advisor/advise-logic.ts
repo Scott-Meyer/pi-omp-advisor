@@ -189,6 +189,39 @@ export function advisorSeverityRank(severity: AdvisorSeverity | undefined): numb
   return ADVISOR_SEVERITY_RANK[severity ?? "nit"];
 }
 
+/** Unconfirmed drafts kept; the oldest are forgotten first. */
+const MAX_DRAFTS = 20;
+
+/** A note the advisor has written but not yet confirmed it wants to send. */
+export interface AdviceDraft {
+  note: string;
+  severity?: AdvisorSeverity;
+  shortTitle?: string;
+  /** Set when this follows up on, or escalates, an earlier note. */
+  targetId?: string;
+}
+
+/** What confirming a draft would do right now, so the advisor can weigh it. */
+export interface SendPreview {
+  /** Where a note of this severity would go. */
+  channel: AdvisorDeliveryChannel;
+  /** What the agent did after the activity under review, as the advisor's feed would show it. */
+  since?: string;
+}
+
+/**
+ * What became of the notes this advisor has sent. Its own model context expires
+ * and is rebuilt; this doesn't, so it can be reminded of what it already said.
+ */
+export interface AdviceHistory {
+  /** Reached the agent, oldest first. */
+  delivered: PendingAdvisorNote[];
+  /** Not in front of the agent yet: still in this review, or in the inbox. */
+  waiting: PendingAdvisorNote[];
+  /** The person removed it from the inbox. */
+  dismissed: PendingAdvisorNote[];
+}
+
 /**
  * State machine backing the `advise` tool: escalation-rank dedupe plus
  * intra-review deferral. One instance per advisor. Framework-agnostic — the pi
@@ -211,6 +244,7 @@ export class AdviseState {
   #deferredNotes: PendingAdvisorNote[] = [];
   #streamedHistory = new Map<string, PendingAdvisorNote>();
   #trackedNotes = new Map<string, PendingAdvisorNote>();
+  #drafts = new Map<string, AdviceDraft>();
 
   constructor(
     private readonly onAdvice: (note: PendingAdvisorNote) => void,
@@ -220,6 +254,33 @@ export class AdviseState {
   /** Begin review without releasing older notes before the model sees the update. */
   beginUpdate(_inProgress?: boolean): void {
     this.#reviewing = true;
+  }
+
+  /**
+   * Hold a note that isn't sent unless the advisor confirms it with the
+   * returned key. It can wait and see: the key stays good in later reviews,
+   * until the oldest drafts are forgotten or the conversation is rewritten.
+   */
+  draft(draft: AdviceDraft): string {
+    let key: string;
+    do key = randomUUID().slice(0, 4); while (this.#drafts.has(key));
+    this.#drafts.set(key, draft);
+    if (this.#drafts.size > MAX_DRAFTS) this.#drafts.delete(this.#drafts.keys().next().value!);
+    return key;
+  }
+
+  /** The draft for this key, once. */
+  takeDraft(key: string): AdviceDraft | undefined {
+    const draft = this.#drafts.get(key.trim());
+    this.#drafts.delete(key.trim());
+    return draft;
+  }
+
+  /** Whether `update()` would put something new in front of the agent, rather than edit a note it hasn't seen. */
+  updateReachesAgent(adviceId: string, severity: AdvisorSeverity | undefined): boolean {
+    const unsent = this.pendingAdvice().find(item => item.adviceId === adviceId);
+    if (unsent) return severity === "blocker" && unsent.severity !== "blocker";
+    return this.#streamedHistory.has(adviceId);
   }
 
   /** Release remaining deferred notes after this review completes successfully. */
@@ -236,8 +297,10 @@ export class AdviseState {
   /** Discard any unreleased notes from a cancelled, aborted, or failed review and return them. */
   discardDeferredNotes(): PendingAdvisorNote[] {
     this.#reviewing = false;
+    this.#drafts.clear();
     const discarded = this.#deferredNotes;
     this.#deferredNotes = [];
+    for (const note of discarded) this.#trackedNotes.delete(note.adviceId);
     return discarded;
   }
 
@@ -247,6 +310,17 @@ export class AdviseState {
       ...this.#deferredNotes.map(note => ({ ...note, status: "deferred" as const })),
       ...(this.pendingAccess?.list() ?? []).map(note => ({ ...note, status: "queued" as const })),
     ];
+  }
+
+  /** Everything this advisor has said so far, by what became of it. */
+  history(): AdviceHistory {
+    const waiting: PendingAdvisorNote[] = this.pendingAdvice();
+    const waitingIds = new Set(waiting.map(note => note.adviceId));
+    return {
+      delivered: [...this.#streamedHistory.values()],
+      waiting,
+      dismissed: [...this.#trackedNotes.values()].filter(note => !waitingIds.has(note.adviceId) && !this.#streamedHistory.has(note.adviceId)),
+    };
   }
 
   /** Render a compact, single-turn snapshot of currently pending/queued advice. */
@@ -393,9 +467,11 @@ export class AdviseState {
     const index = this.#deferredNotes.findIndex(item => item.adviceId === adviceId);
     if (index >= 0) {
       const [removed] = this.#deferredNotes.splice(index, 1);
+      this.#trackedNotes.delete(adviceId);
       return { changed: true, text: `Withdrew pending advice ${adviceId}.`, withdrawnNote: removed?.note };
     }
     if (this.pendingAccess?.withdraw(adviceId)) {
+      this.#trackedNotes.delete(adviceId);
       return { changed: true, text: `Withdrew queued advice ${adviceId}.` };
     }
     return this.#notPending();

@@ -13,6 +13,17 @@ function access(inbox: AdvisorInbox, advisor: string): PendingAdviceAccess {
   };
 }
 
+type Tools = Awaited<ReturnType<typeof makeAdviseTool>>;
+
+/** An advisor that speaks and means it: calls the tool, then confirms if asked "are you sure?". */
+async function say(tools: Tools, tool: Tools["tool"], args: Record<string, unknown>): Promise<any> {
+  const run = async (target: Tools["tool"], input: Record<string, unknown>) =>
+    (await target.execute("fixture", input as any, undefined, undefined, {} as any)).details as any;
+  const details = await run(tool, args);
+  if (!details.confirmKey) return details;
+  return { ...details, ...await run(tools.controlTools.find(candidate => candidate.name === "confirm_advice")!, { key: details.confirmKey }) };
+}
+
 test("review can revise and withdraw notes before they are released upon completion", () => {
   const sent: PendingAdvisorNote[] = [];
   const state = new AdviseState(note => sent.push(note));
@@ -83,8 +94,7 @@ for (const deferred of [false, true]) {
     const guard = new AdvisorEmissionGuard();
     const tools = await makeAdviseTool(note => inbox.enqueue({ ...note, advisor: "a" }), note => guard.accept(note),
       access(inbox, "a"), undefined, undefined, note => guard.remember(note), note => guard.forget(note));
-    const invoke = async (tool: typeof tools.tool, args: Record<string, unknown>) =>
-      (await tool.execute("fixture", args as any, undefined, undefined, {} as any)).details as any;
+    const invoke = (tool: typeof tools.tool, args: Record<string, unknown>) => say(tools, tool, args);
     if (deferred) tools.state.beginUpdate(true);
     const original = await invoke(tools.tool, { note: "Initial queued concern", severity: "concern" });
     guard.beginUpdate();
@@ -119,8 +129,7 @@ test("withdrawing a deferred note forgets it so it can be re-raised later", asyn
     note => guard.remember(note),
     note => guard.forget(note),
   );
-  const invoke = async (tool: typeof tools.tool, args: Record<string, unknown>) =>
-    (await tool.execute("fixture", args as any, undefined, undefined, {} as any)).details as any;
+  const invoke = (tool: typeof tools.tool, args: Record<string, unknown>) => say(tools, tool, args);
 
   tools.state.beginUpdate();
   guard.beginUpdate();
@@ -153,8 +162,7 @@ test("revising a deferred note forgets the old text so it can be re-raised later
     note => guard.remember(note),
     note => guard.forget(note),
   );
-  const invoke = async (tool: typeof tools.tool, args: Record<string, unknown>) =>
-    (await tool.execute("fixture", args as any, undefined, undefined, {} as any)).details as any;
+  const invoke = (tool: typeof tools.tool, args: Record<string, unknown>) => say(tools, tool, args);
 
   tools.state.beginUpdate();
   guard.beginUpdate();
@@ -235,12 +243,10 @@ test("a shortTitle rides with a note through delivery and rendering", () => {
 test("the advise and revise tools accept the ShortTitle key end to end", async () => {
   const inbox = new AdvisorInbox();
   const tools = await makeAdviseTool(note => inbox.enqueue({ ...note, advisor: "a" }));
-  const invoke = async (tool: typeof tools.tool, args: Record<string, unknown>) =>
-    (await tool.execute("fixture", args as any, undefined, undefined, {} as any)).details as any;
+  const invoke = (tool: typeof tools.tool, args: Record<string, unknown>) => say(tools, tool, args);
 
   tools.state.beginUpdate();
   const submitted = await invoke(tools.tool, { note: "Check the dispose path", severity: "concern", ShortTitle: "Unclosed handle" });
-  assert.equal(submitted.suppressed, false);
   const revised = await invoke(tools.controlTools.find(tool => tool.name === "revise_advice")!,
     { adviceId: submitted.adviceId, note: "The dispose path leaks the handle", ShortTitle: "Handle leak on dispose" });
   assert.equal(revised.changed, true);
@@ -285,16 +291,13 @@ test("update_advice updates queued notes, delivers follow-up on streamed notes, 
   );
   toolsRef = tools;
 
-  const invoke = async (name: string, args: Record<string, unknown>) => {
-    const t = name === "advise" ? tools.tool : tools.controlTools.find(tool => tool.name === name)!;
-    return (await t.execute("fixture", args as any, undefined, undefined, {} as any)) as any;
-  };
+  const invoke = async (name: string, args: Record<string, unknown>) =>
+    ({ details: await say(tools, name === "advise" ? tools.tool : tools.controlTools.find(tool => tool.name === name)!, args) });
 
   tools.state.beginUpdate();
   // 1. Submit initial note (deferred in review)
   const res1 = await invoke("advise", { note: "First draft", severity: "concern", ShortTitle: "Draft 1" });
   const adviceId1 = res1.details.adviceId;
-  assert.ok(res1.content[0].text.includes("[Review allowance: 1 of 3 used"));
 
   // 2. update_advice while deferred in review: forgets old draft text and updates in place
   const res2 = await invoke("update_advice", { targetId: adviceId1, note: "Second draft", ShortTitle: "Draft 2" });
@@ -320,6 +323,7 @@ test("update_advice updates queued notes, delivers follow-up on streamed notes, 
   assert.equal(inbox.items.length, 0, "withdrawn from inbox on blocker escalation");
 
   // 6. Test dismissal: submit second note into inbox, then operator dismisses it
+  guard.beginUpdate();
   tools.state.beginUpdate();
   const res5 = await invoke("advise", { note: "Third note", severity: "nit" });
   const adviceId2 = res5.details.adviceId;
@@ -334,7 +338,9 @@ test("update_advice updates queued notes, delivers follow-up on streamed notes, 
   assert.equal(inbox.items.length, 0, "remains dismissed");
   assert.equal(streamed.length, 1, "no extra stream delivery");
 
-  // 7. Update an already-streamed note: delivers a follow-up note referencing the original
+  // 7. Update an already-streamed note: delivers a follow-up note referencing the original.
+  // The agent has to read it, so it uses this review's allowance like a new note.
+  guard.beginUpdate();
   tools.state.beginUpdate();
   const res7 = await invoke("update_advice", { targetId: adviceId1, note: "Follow-up refined finding" });
   assert.equal(res7.details.outcome, "delivered_followup");

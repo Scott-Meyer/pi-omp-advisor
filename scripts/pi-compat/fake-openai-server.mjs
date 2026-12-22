@@ -15,7 +15,8 @@ http.createServer(async (req, res) => {
     res.end(JSON.stringify({ error: { message: "ADVISOR-PROVIDER-DOWN", type: "server_error" } }));
     return;
   }
-  const delay = advisor ? Number(process.env.ADVISOR_DELAY_MS||0)
+  // Only an advisor's first request in a review is slow, so its confirmed note still lands in the window under test.
+  const delay = advisor ? (body.messages.at(-1)?.role === "tool" ? 0 : Number(process.env.ADVISOR_DELAY_MS||0))
     : summary ? Number(process.env.SUMMARY_DELAY_MS||0) : Number(process.env.PRIMARY_DELAY_MS||800);
   await new Promise(r => setTimeout(r, delay));
   res.writeHead(200, {"content-type":"text/event-stream"});
@@ -27,6 +28,13 @@ http.createServer(async (req, res) => {
     advised = true;
     const args = JSON.stringify({ note: "HELD-NOTE: check the retry path", severity: process.env.ADVISOR_ADVISE });
     res.write(c({role:"assistant",tool_calls:[{index:0,id:"call_1",type:"function",function:{name:"advise",arguments:args}}]}));
+    res.write(c({}, "tool_calls")); res.end("data: [DONE]\n\n");
+    return;
+  }
+  // Asked "are you sure?", it confirms with the key it was given.
+  const confirmKey = advisor && body.messages.at(-1)?.role === "tool" ? JSON.stringify(body.messages.at(-1).content).match(/confirm_advice and key \W+(\w+)/)?.[1] : undefined;
+  if (confirmKey) {
+    res.write(c({role:"assistant",tool_calls:[{index:0,id:"call_2",type:"function",function:{name:"confirm_advice",arguments:JSON.stringify({ key: confirmKey })}}]}));
     res.write(c({}, "tool_calls")); res.end("data: [DONE]\n\n");
     return;
   }

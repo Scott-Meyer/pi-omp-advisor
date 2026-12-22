@@ -29,12 +29,28 @@ first-line error previews and bounded edit/write diffs may be included. Its rece
 **48,000 estimated input
 tokens** by default, and primary-agent reasoning is excluded unless explicitly enabled.
 
-An advisor reaches the primary agent and operator through `advise(note, severity?, ShortTitle?)`
-and `update_advice(targetId, note, ShortTitle?, severity?)`.
-Alongside them, an advisor gets whatever investigative tools its config grants — by
+### Are you sure?
+
+A note always looks useful to whoever is writing it, so speaking up takes two
+steps, like a confirmation dialog. `advise(note, severity?, ShortTitle?)` only
+drafts a note. The advisor gets back a key, plus what it may have lost track of:
+
+- whether sending would interrupt the agent
+- which notes it already sent, which are still waiting, and which you dismissed
+- what the agent did while the advisor was reviewing
+
+`confirm_advice(key)` sends it, optionally reworded or at a lower severity.
+Doing nothing sends nothing, and a draft can be confirmed in a later review if
+the advisor would rather wait and see.
+
+`update_advice(targetId, note, ShortTitle?, severity?)` edits a note the agent
+hasn't seen yet. If the agent has seen it, the update is a new message, so it
+goes through the same question.
+
+Alongside these, an advisor gets whatever investigative tools its config grants — by
 default the read-only set `read`, `grep`, `find` (configured as `glob` too) — so it can check a
 claim before raising it. Advice-management tool responses include a live snapshot of
-its pending queue and review allowance, avoiding separate state-query turns. How a
+its pending queue, avoiding separate state-query turns. How a
 note reaches the primary depends on severity and on what the primary is doing:
 
 | Situation | Channel |
@@ -58,9 +74,8 @@ pre-execution check of each tool call.
 
 Two gates keep the primary's transcript clean even when an advisor model
 misbehaves: a noise filter (`stop`, `done`, `lgtm`, `no issues`, …) and an
-allowance of up to 3 accepted notes per review update (with allowance metadata
-`[Review allowance: N of 3 used]` returned on every tool completion), both
-applied at the tool-call boundary before a note can enter the delivery state machine.
+limit of 3 drafts per review, follow-ups on delivered notes included. Both apply
+when a note is drafted, before it can be confirmed.
 
 Preserved notes remain in an extension-owned **Advisor inbox** instead of pi's
 invisible `nextTurn` queue. A widget above the editor shows up to three queued

@@ -135,9 +135,12 @@ is just `yaml`. Rules:
 ```
 
 For inbox delivery, `npm run test:pi` drives the installed `pi` binary in RPC
-mode against an isolated agent dir and a local fake provider (about 40s). It
+mode against an isolated agent dir and a local fake provider (about 2 minutes). It
 checks what the primary model is actually sent when a held advisory meets a
-peer-started run, a mid-run resume, a normal prompt, and inbox "Deliver all".
+peer-started run, a mid-run resume, a normal prompt, and inbox "Deliver all",
+and that both models get their full instructions and keep their cached
+conversations. Run it after every Pi upgrade: unit tests use the SDK in
+`node_modules`, so they can't notice that a newer Pi behaves differently.
 With `RUN_TUI=1` (Python with `pexpect`), it also runs the real TUI against a
 failing advisor provider and checks that the error is not drawn over the editor,
 that the footer shows `⚠`, and that `/advisor status` explains it.
@@ -173,11 +176,13 @@ PI_ADVISOR_DEBUG=1 timeout 240 pi -p "..." 2>&1 | grep pi-omp-advisor
 
 ```
 [advisor:debug] advise() called severity=concern note="..."
+[advisor:debug] confirm_advice() key=3f9c found=true
 [advisor:debug] route advisor=advisor severity=concern -> channel=preserve (streaming=false preserveOnly=true immune=false)
 ```
 
-The first line proves the advisor has a working `advise` tool; the second proves
-the guard admitted the note and shows which channel it took.
+The first line proves the advisor has a working `advise` tool, the second that it
+chose to send the note, and the third shows which channel it took. An `advise()`
+with no confirmation after it is an advisor deciding the note wasn't worth it.
 
 **Do not use `"customType":"advisor"` in the session jsonl as the headless
 success signal.** Headless runs set `preserveOnly`, so a `concern` routes to
@@ -214,7 +219,7 @@ the note arrives — give it a long multi-step task (read several files one at a
 time) so its turn outlives the advisor's round trip.
 
 To force a note on demand, drop a project-scope `WATCHDOG.yml` in the scratch
-directory whose `instructions:` require exactly one `advise` call. Discovery
+directory whose `instructions:` require exactly one `advise` call, confirmed. Discovery
 walks up from cwd, and a project entry replaces a user-scope advisor with the
 same name.
 
@@ -296,10 +301,10 @@ that protects the mechanics but does not replace this two-model session test.
   telemetry timers — inside a throwaway watcher context. That is what made
   headless pi hang forever instead of exiting: nested MCP child processes kept
   the event loop alive past teardown.
-- **The emission guard gates new notes at the tool-call boundary**, not during
-  a deferred flush. Each deferred note already spent its update's allowance (up to
-  3 accepted notes per review cycle). Revisions and updates edit a held note or
-  follow up and do not spend a new-note slot.
+- **The emission guard gates notes when they are drafted**, not when they are
+  confirmed or released, with up to 3 drafts per review. Only a confirmed note
+  is remembered as said. Editing a note the agent hasn't seen is free; anything
+  that puts a new message in front of the agent is not.
 - **Review before release.** `beginUpdate` leaves deferred advice editable.
   A completed review calls `finishUpdate` to release accepted notes into the
   delivery channels (steer for concerns during active work, aside for nits,

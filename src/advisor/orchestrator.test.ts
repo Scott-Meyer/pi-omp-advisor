@@ -135,7 +135,7 @@ async function harness(t: TestContext, review: Review, options?: { stop?: Primar
               const view: AgentMessage[] = await session.agent.transformContext?.(state.messages, controller.signal) ?? state.messages;
               const text = view.map(message => JSON.stringify(message)).join("\n");
               const requestModel = state.model as { provider?: string; id?: string };
-              const result = await review(text, async (name, args = {}) => {
+              const callTool = async (name: string, args: Record<string, unknown> = {}): Promise<any> => {
                 const tool = tools.find(candidate => candidate.name === name)!;
                 assert.ok(tool, `tool ${name} registered`);
                 const toolMessage = {
@@ -150,7 +150,13 @@ async function harness(t: TestContext, review: Review, options?: { stop?: Primar
                 finishMessage(toolResult);
                 emit({ type: "turn_end", message: toolMessage, toolResults: [toolResult] });
                 emit({ type: "turn_start" });
-                return result.details;
+                return { ...result.details as object, reply: result.content.map(part => part.type === "text" ? part.text : "").join("\n") };
+              };
+              // Tests that speak mean it, so confirm straight away; "draft" stops at the question.
+              const result = await review(text, async (name, args) => {
+                if (name === "draft") return callTool("advise", args);
+                const details = await callTool(name, args);
+                return details?.confirmKey ? { ...details, ...await callTool("confirm_advice", { key: details.confirmKey }) } : details;
               }, controller.signal).catch(error => {
                 reviewFailures.push(error);
                 throw error;
@@ -657,6 +663,71 @@ test("a failed context reset disposes both the unsupported replacement and halte
   assert.equal(sessionCount(), 2);
   assert.equal(sessionDisposals(), 2);
   assert.equal(orchestrator.statusOverview()[0]?.status, "error");
+});
+
+test("a note nobody confirmed reaches nobody, and can still be confirmed after waiting to see", async t => {
+  let review = 0;
+  let key = "";
+  const { orchestrator, inbox, sent } = await harness(t, async (_text, call) => {
+    if (++review === 1) key = (await call("draft", { note: "The retry path is untested", severity: "blocker" })).confirmKey;
+    if (review === 3) {
+      assert.equal((await call("confirm_advice", { key, note: "Retry is untested", severity: "concern" })).sent, true);
+      assert.equal((await call("confirm_advice", { key })).sent, false, "a key sends its note once");
+    }
+  });
+  for (let i = 0; i < 2; i++) {
+    update(orchestrator, true);
+    assert.equal(await orchestrator.drainForExit(1000), true);
+    assert.deepEqual([...inbox.items, ...sent], []);
+  }
+  update(orchestrator, true);
+  assert.equal(await orchestrator.drainForExit(1000), true);
+  assert.deepEqual(inbox.items.map(({ note, severity }) => ({ note, severity })), [{ note: "Retry is untested", severity: "concern" }]);
+});
+
+test("\"are you sure?\" says what sending does, what became of earlier notes, and what the agent did meanwhile", async t => {
+  let streaming = true;
+  let review = 0;
+  const replies: string[] = [];
+  const reviewing = deferred();
+  const agentMovedOn = deferred();
+  const { orchestrator, inbox } = await harness(t, async (_text, call) => {
+    review++;
+    if (review === 1) {
+      replies.push((await call("draft", { note: "First thing", severity: "concern" })).reply);
+      await call("advise", { note: "Said while it worked", severity: "concern", ShortTitle: "Timer leak" });
+    }
+    if (review === 2) {
+      await call("advise", { note: "Said while idle", severity: "nit", ShortTitle: "Rename flag" });
+      await call("advise", { note: "Also said while idle", severity: "nit", ShortTitle: "Stale comment" });
+    }
+    if (review === 3) {
+      reviewing.resolve();
+      await agentMovedOn.promise;
+      replies.push((await call("draft", { note: "One more thing", severity: "concern" })).reply);
+    }
+  }, { primary: { isStreaming: () => streaming, isAborting: () => false, isAutoResumeSuppressed: () => false } });
+
+  update(orchestrator, true);
+  assert.equal(await orchestrator.drainForExit(1000), true);
+  streaming = false;
+  update(orchestrator, true);
+  assert.equal(await orchestrator.drainForExit(1000), true);
+  inbox.dismiss(inbox.items.find(item => item.shortTitle === "Stale comment")!.id); // the person removes it
+  update(orchestrator, true);
+  await reviewing.promise;
+  orchestrator.onMessage({ role: "user", content: "Never mind, I already fixed it", timestamp: Date.now() });
+  agentMovedOn.resolve();
+  assert.equal(await orchestrator.drainForExit(1000), true);
+
+  assert.match(replies[0]!, /interrupts the agent/u);
+  assert.doesNotMatch(replies[0]!, /Your notes so far/u, "nothing has been said yet");
+  assert.match(replies[1]!, /isn't working right now/u);
+  assert.match(replies[1]!, /1 sent to the agent, 1 waiting, 1 dismissed by the person/u);
+  assert.match(replies[1]!, /Timer leak \(concern, sent/u);
+  assert.match(replies[1]!, /Rename flag \(nit, waiting/u);
+  assert.match(replies[1]!, /Stale comment \(nit, dismissed by the person/u);
+  assert.match(replies[1]!, /Never mind, I already fixed it/u);
 });
 
 test("real review tools revise/withdraw deferred notes before review releases them", async t => {

@@ -137,6 +137,13 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // Asked "are you sure?", the advisor confirms with the key it was given.
+  const confirmKey = hasAdvise && last?.role === "tool" ? contentText(last).match(/confirm_advice and key \W+(\w+)/)?.[1] : undefined;
+  if (confirmKey) {
+    callTool("confirm_advice", { key: confirmKey });
+    return;
+  }
+
   if (hasAdvise && (scenario === "slow-advisor" || (scenario === "advice-then-slow" && currentCalledTools.includes("advise")))) {
     let sent = false;
     const timer = setTimeout(() => {

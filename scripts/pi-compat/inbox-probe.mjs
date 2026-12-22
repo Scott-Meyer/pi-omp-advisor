@@ -46,8 +46,8 @@ child.kill();
 const text = m => (typeof m.content === "string" ? m.content : JSON.stringify(m.content));
 const log = readFileSync(requestLog, "utf8").trim().split("\n").filter(Boolean).map(l => JSON.parse(l));
 const primary = log.filter(r => r.messages && !r.advisor);
-// When the advisor's advise call was recorded: its follow-up request carries the tool result.
-const adviceAt = log.find(r => r.advisor && r.messages.at(-1)?.role === "tool")?.t;
+// When the advisor's confirmed note was recorded: its next request carries that tool result.
+const adviceAt = log.find(r => r.advisor && r.messages.at(-1)?.role === "tool" && !text(r.messages.at(-1)).includes("Not sent yet"))?.t;
 const summaryStarts = log.filter(r => r.summary).map(r => r.t);
 const summaryEnds = log.filter(r => r.summaryDone).map(r => r.t);
 const label = m => text(m).includes("HELD-NOTE") ? "NOTE" : text(m).includes("summary of the session") ? "SUMMARY" : text(m).includes("PEER-WAKE") ? "PEER" : text(m).includes("USER-PROMPT") ? "PROMPT" : m.role;

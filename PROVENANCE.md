@@ -258,6 +258,12 @@ copyright Scott Meyer, MIT (see `LICENSE`):
    this race. The Parley project found this (pi-parley 1.9.0); the fix is
    original to this project (Scott Meyer, MIT).
 
+18. **Confirming before sending.** Upstream's `advise` delivers directly. Here it
+    drafts, and `confirm_advice` sends. The reply in between shows what sending
+    would do, what became of this advisor's earlier notes, and what the primary
+    did during the review. Follow-ups on delivered notes and escalations to
+    `blocker` are confirmed too, and count toward the per-review limit.
+
 ## Corrections made after the initial port
 
 Bugs in this port's own wiring, found by running it (the port was written but

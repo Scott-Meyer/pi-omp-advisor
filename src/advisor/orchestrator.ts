@@ -39,12 +39,13 @@ import {
   type PendingAdvisorNote,
   type PendingAdviceAccess,
   type AdvisorSeverity,
+  type SendPreview,
 } from "./advise-logic.ts";
 import { ADVISOR_COMMUNICATION_TOOLS, makeAdviseTool } from "./advise-tool.ts";
 import { formatNotebookHandover, makeNotebookTool, NOTEBOOK_TOOL_NAME, type NotebookEntry } from "./notebook.ts";
 import { AdvisorEmissionGuard } from "./emission-guard.ts";
 import { AdvisorUsageLedger, type AdvisorUsageConnection, type AdvisorUsageStatus } from "./usage.ts";
-import { openToolCallsAfter, renderAdvisorDeltaMessages } from "./delta-render.ts";
+import { joinAdvisorDeltaMessages, openToolCallsAfter, renderAdvisorDeltaMessages } from "./delta-render.ts";
 import { advisorObservationContent } from "./observations.ts";
 import { SerializedTransition } from "./serialized-transition.ts";
 import { installAdvisorContextWindow, type ContextWindowStatus } from "./context-window.ts";
@@ -127,6 +128,15 @@ function withAdvisorTools(toolNames: string[], notebook = false): string[] {
     ...(toolNames.includes("request_stop") ? ADVISOR_STOP_TOOLS : []),
     ...(notebook ? [NOTEBOOK_TOOL_NAME] : []),
   ])];
+}
+/** Room for what the agent did during a review in the confirmation reply; the most recent is kept. */
+const SINCE_REVIEW_CHARS = 2_000;
+/** The end of the activity that fits, starting at a whole card when there is one. */
+function latestActivity(activity: string): string {
+  if (activity.length <= SINCE_REVIEW_CHARS) return activity;
+  const tail = activity.slice(-SINCE_REVIEW_CHARS);
+  const card = tail.search(/^### /mu);
+  return `…\n${card >= 0 ? tail.slice(card) : tail}`;
 }
 /** How long the primary may be paused waiting for a slow advisor to catch
  *  up before the session gives up and moves on (upstream: 30_000ms). */
@@ -597,6 +607,7 @@ export class AdvisorOrchestrator {
       note => emissionGuard.remember(note),
       note => emissionGuard.forget(note),
       currentModel,
+      severity => this.#previewSend(sourceName, severity),
     );
 
     const resourceLoader = new DefaultResourceLoader({
@@ -889,6 +900,7 @@ export class AdvisorOrchestrator {
           note => advisor.emissionGuard.remember(note),
           note => advisor.emissionGuard.forget(note),
           currentModel,
+          severity => this.#previewSend(advisor.sourceName, severity),
         );
         const created = await this.createSession({
           sessionManager: SessionManager.inMemory(ctx.cwd),
@@ -1301,6 +1313,23 @@ export class AdvisorOrchestrator {
       terminalAnswerNoQueuedWork: !streaming && !this.#host.hasQueuedWork(),
       interruptImmuneTurnActive: isInterruptingSeverity(severity) && this.#isImmuneTurnActive(),
     });
+  }
+
+  /** What sending a note of this severity would do right now; see SendPreview. */
+  #previewSend(sourceName: string | undefined, severity: AdvisorSeverity | undefined): SendPreview {
+    const advisor = this.#advisors.find(candidate => candidate.sourceName === sourceName);
+    // Activity that arrived during this review; the next one will show it in full.
+    const unseen = advisor
+      ? [...advisor.queue.flatMap(item => item.batch), ...(advisor.awaitingBatch ?? []), ...advisor.pendingMessages]
+      : [];
+    const activity = joinAdvisorDeltaMessages(renderAdvisorDeltaMessages(unseen, {
+      wip: this.#host.isStreaming(), includeThinking: false, earlierCalls: advisor?.openCalls,
+      toolSource: name => this.#host.toolSource?.(name),
+    }) ?? []);
+    return {
+      channel: this.#paused ? "preserve" : this.#deliveryChannel(severity),
+      ...(activity ? { since: latestActivity(activity) } : {}),
+    };
   }
 
   #routeAdvice(sourceName: string | undefined, advice: PendingAdvisorNote): void {

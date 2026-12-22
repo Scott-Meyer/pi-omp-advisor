@@ -109,7 +109,7 @@ advisors:
     model: compat/compat-model
     tools: [read, request_stop]
     contextTokens: 8192
-    instructions: Review the observed turn and call advise once with a short title.
+    instructions: Review the observed turn and call advise once with a short title, then confirm it.
 YAML
 cat >"$WORK/project/.omp/skills/resume-check/SKILL.md" <<'MARKDOWN'
 ---
@@ -198,7 +198,7 @@ const [log, out, err] = process.argv.slice(2);
 const rows = fs.readFileSync(log, "utf8").trim().split(/\n/).map(JSON.parse);
 const primary = rows.find(row => !row.advisorRequest);
 const advisor = rows.find(row => row.advisorRequest);
-const expected = ["read", "advise", "update_advice", "pending_advice", "revise_advice", "withdraw_advice"];
+const expected = ["read", "advise", "confirm_advice", "update_advice", "pending_advice", "revise_advice", "withdraw_advice"];
 if (fs.readFileSync(out, "utf8").trim() !== "PRIMARY_COMPAT_OK") throw new Error("unexpected primary output");
 if (JSON.stringify(advisor?.toolNames) !== JSON.stringify(expected)) throw new Error(`advisor tools were ${JSON.stringify(advisor?.toolNames)}`);
 if (!primary?.toolNames.includes("bash") || !primary.toolNames.includes("write")) throw new Error("primary tools were unexpectedly restricted");
@@ -321,7 +321,7 @@ advisors:
     model: compat/compat-model
     tools: [read]
     contextTokens: 8192
-    instructions: Review the observed turn and call advise once with a short title.
+    instructions: Review the observed turn and call advise once with a short title, then confirm it.
 YAML
 READ_PATH_OVERRIDE="$WORK/notebook-project/large-multiline-fixture.txt" start_server notebook "$WORK/notebook.requests.jsonl"
 node "$ROOT/scripts/omp-compat/rpc-two-update-probe.mjs" "$OMP_BIN" "$WORK/notebook-project" "$WORK/notebook.rpc.json" >"$WORK/notebook.probe.txt"
